@@ -258,6 +258,9 @@ def session_inventory(authority, policy, agent, cwd):
     from gateway.session_authorities import owner_scope
     info: dict = {"tools": {}, "skills": {}, "mcp_servers": [], "version": "", "release_date": "",
                   "update_behind": None, "update_command": "", "branch": "", "project": None}
+    if policy is not None and policy.evaluation_isolation:
+        info.update(provider=policy.provider or '', enabled_toolsets=[])
+        return info  # no discovery/check_fn side effects before the first evaluation prompt
     with owner_scope(authority):
         config = policy.config(authority, secrets=False) if policy is not None else {}
         if agent is not None:
