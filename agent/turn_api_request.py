@@ -124,6 +124,8 @@ def build_request_payload(
 
     # The real request about to go out refreshes the cache entry itself.
     cancel_prompt_cache_warming(agent, "new request in flight")
+    from agent.evaluation_policy import assert_request
+    assert_request(agent, tools_for_api)
     agent._reset_stream_delivery_tracking()
     # Per-attempt first-chunk timestamp so a stale value never leaks into post_api_request.
     agent._last_api_first_chunk_at = None
@@ -209,6 +211,8 @@ def build_api_request(
         effective_task_id=effective_task_id, turn_id=turn_id,
     )
 
+    from agent.evaluation_policy import assert_request
+    assert_request(agent, api_kwargs.get('tools'))
     if env_var_enabled("HERMES_DUMP_REQUESTS"):
         agent._dump_api_request_debug(api_kwargs, reason="preflight")
 

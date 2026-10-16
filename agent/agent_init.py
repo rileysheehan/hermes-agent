@@ -991,6 +991,11 @@ def _client_kwargs_from_routed(client, timeout) -> dict[str, Any]:
 
 
 def _load_tools(agent, enabled_toolsets, disabled_toolsets):
+    from agent.evaluation_policy import active, empty_tools
+    if active(agent):
+        agent.disabled_toolsets = disabled_toolsets
+        empty_tools(agent)
+        return
     # A feature that left core (Home Assistant) is installed once per process before discovery, so its tools
     # are in this snapshot; outcomes wait for a turn someone sees (deliver_kept_startup_notices), maybe not ours.
     from hermes_cli.left_core_migration import recover_at_startup
@@ -2079,6 +2084,10 @@ def init_agent(
     side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
 ):
+    from agent.evaluation_policy import bind_agent
+    bind_agent(agent, session_id)
+    if agent._evaluation_isolation:
+        skip_background_review = True
     from agent.safe_worker_policy import safe_worker_enabled
 
     if safe_worker_enabled():
@@ -2179,6 +2188,8 @@ def init_agent(
 
     _apply_display_config(agent, _agent_cfg, platform)
     _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=memory_manager)
+    from agent.evaluation_policy import assert_provider
+    assert_provider(agent)
     _apply_agent_section(agent, _agent_cfg)
     cs = _parse_compression_config(agent, _agent_cfg)
     _config_context_length, _custom_providers, _effective_context_length, _model_cfg = _resolve_context_length(
@@ -2194,6 +2205,9 @@ def init_agent(
     _clamp_compressor_to_ollama_num_ctx(agent)
     _emit_compression_summary(agent, cs)
     _snapshot_primary_runtime(agent)
+    from agent.evaluation_policy import active, empty_tools
+    if active(agent):
+        empty_tools(agent)  # provider/context-engine injection must not advertise tools either
 
 
 __all__ = ["init_agent"]

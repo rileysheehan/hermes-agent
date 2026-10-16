@@ -363,6 +363,12 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     from gateway.session_local_recovery import restore_local_session
     authority._require_admission_open()
     sid = local_session_id(authority.profile_id, actor.subject, request_id)
+    if policy.evaluation_isolation:
+        from agent.evaluation_policy import enroll, EvaluationIsolationError
+        try:
+            enroll(authority.profile_id, sid)
+        except (OSError, EvaluationIsolationError) as exc:
+            raise AuthorityRefusal('evaluation_isolation_unproven') from exc
     from gateway.session_policy import bind_launch_key, restore_policy, launch_key
     store = authority_persistence(authority)
     if store.sessions.get(sid) is not None:
@@ -556,6 +562,8 @@ def local_session_info(authority, ref):
         notices = (project_plugins_warning(policy), NOT_LOCAL_WARNING if policy.client_env_remote else None)
         if warning := ' '.join(filter(None, notices)):
             info['config_warning'] = warning
+    from gateway.session_evaluation import proof
+    info.update(proof(authority, ref, policy))
     info.update(_classic_cli_fields(authority, ref, live, agent, policy))
     return info
 
