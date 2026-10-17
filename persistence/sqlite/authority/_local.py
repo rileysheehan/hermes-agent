@@ -66,15 +66,7 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         policy, entry = receipt['policy'], receipt['entry']
         from datetime import datetime
         started = datetime.fromisoformat(entry['created_at']).timestamp()
-        if policy.get('evaluation_isolation') is True:
-            # Both sync and async creators reach this serialized decision. A
-            # refused retry must not mark the winner's production session;
-            # a fresh evaluation is still enrolled before commit/publication.
-            from agent.evaluation_policy import enroll, EvaluationIsolationError
-            try:
-                enroll(receipt['profile_id'], sid)
-            except (OSError, EvaluationIsolationError) as exc:
-                raise AuthorityRefusal('evaluation_isolation_unproven') from exc
+        _enroll_creation_policy(receipt)
         # Auxiliary usage inserts created_source='unknown' when it creates the row
         # (record_auxiliary_usage carries no surface). The creator upsert repairs
         # 'unknown', but this DO NOTHING insert does not, so the surface is stamped here.
@@ -121,6 +113,21 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
                  if source in lanes}
         return hand_off_conversations(conn, moved)
     return holder._execute_write(write)
+
+
+def _enroll_creation_policy(receipt):
+    """Run under the creation writer lock, after conflicts and before publication.
+
+    The marker and SQLite are not one transaction: failed enrollment/storage or a
+    dead creator may leave a marker without a receipt. Only evaluation can recover
+    that identity; never remove the marker to make production appear writable.
+    """
+    from agent.evaluation_policy import enroll, require_unenrolled, EvaluationIsolationError
+    try:
+        check = enroll if receipt['policy'].get('evaluation_isolation') is True else require_unenrolled
+        check(receipt['profile_id'], receipt['session_id'])
+    except (OSError, EvaluationIsolationError) as exc:
+        raise AuthorityRefusal('evaluation_isolation_unproven') from exc
 
 
 def local_receipt(holder, session_id):
