@@ -39,7 +39,10 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
     def write(conn):
         _epoch(conn, epoch)
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+        fresh = json.loads(receipt['policy']['request_json']).get('fresh_only') is True
         if old is not None:
+            if fresh:
+                raise AuthorityRefusal('admission_conflict')
             try:
                 saved = json.loads(old[0])
                 same = all(saved[k] == receipt[k] for k in (
@@ -50,6 +53,17 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
             if not same:
                 raise AuthorityRefusal('invalid_params')
             return saved, False
+        title = receipt.get('fresh_title')
+        if fresh:
+            from persistence.sqlite._state.common import escape_like
+            from persistence.sqlite.conversation._store.titles import sanitize_title
+            if not isinstance(title, str) or sanitize_title(title) != title:
+                raise AuthorityRefusal('invalid_params')
+            # Refuse all matching rows, including hidden/foreign/empty/archived rows. Never
+            # borrow the ordinary title setter's ghost reclamation or disclose a row identity.
+            if conn.execute("SELECT 1 FROM sessions WHERE id=? OR title=? OR title LIKE ? ESCAPE '\\' LIMIT 1",
+                            (title, title, escape_like(title) + ' #%')).fetchone():
+                raise AuthorityRefusal('admission_conflict')
         from ..conversation._store.retirement import RETIRED_PREFIX
         if conn.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + sid,)).fetchone():
             # Deleted: its receipt was retired with the transcript; a create/cron retry must not
@@ -81,6 +95,10 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
             (sid, policy['source'], created, receipt['principal_id'], route,
              entry['origin']['chat_id'], policy['model'], _row_cwd(policy), _own_profile_name(holder),
              _json(entry['origin']), started))
+        if fresh:
+            from persistence.sqlite._state.common import TITLE_SOURCE_USER
+            conn.execute('UPDATE sessions SET title=?, title_source=? WHERE id=?',
+                         (title, TITLE_SOURCE_USER, sid))
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
