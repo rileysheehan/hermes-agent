@@ -25,6 +25,7 @@ from hermes_cli.dotenv_parser import (
     resolve_dotenv_assignments as _resolve_dotenv_assignments,
 )
 from hermes_constants import hermes_home_key, is_launch_only_env_key
+from agent.managed_authority import authority_scoped_startup
 from hermes_cli.left_core_migration import profile_env_names
 from pm.environments import remember_inherited_path
 from utils import atomic_replace, mkstemp_beside
@@ -933,6 +934,7 @@ def _load_user_dotenv(path: Path, *, load_pass: int, override: bool = True) -> b
     return True
 
 
+@authority_scoped_startup
 def load_hermes_dotenv(
     *,
     hermes_home: str | os.PathLike | None = None,
