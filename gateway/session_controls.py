@@ -570,6 +570,10 @@ class AuthorityConnection:
     async def create(self, ref, params):
         from gateway.session_local_title import validate_title
         title = validate_title(params.pop('title')) if 'title' in params else None
+        if 'fresh_only' in params and type(params['fresh_only']) is not bool:
+            raise AuthorityRefusal('invalid_params')
+        if params.get('fresh_only') is True and title is None:
+            raise AuthorityRefusal('invalid_params')
         if 'evaluation_isolation' in params and not title:
             raise AuthorityRefusal('evaluation_policy_locked')
         if title is None:
@@ -594,9 +598,16 @@ class AuthorityConnection:
         hidden = params.pop('hidden', False)
         if type(hidden) is not bool:
             raise AuthorityRefusal('invalid_params', field='hidden', detail='must be a boolean')
+        fresh = params.get('fresh_only') is True
+        if fresh:
+            self.authority._require_admission_open()
+            if 'session:create' not in self.actor.capabilities:
+                raise AuthorityRefusal('permission_denied')
+        # Fresh creation never resolves a title to a readable/foreign session. The final
+        # decision (all rows, including hidden/foreign) belongs to the SQLite writer.
         held = None
         try:
-            ref = title and resolve_titled_session(self.authority, self.actor, title, missing_ok=True)
+            ref = None if fresh else title and resolve_titled_session(self.authority, self.actor, title, missing_ok=True)
         except AuthorityRefusal as exc:
             from gateway.session_bot import unadoptable_bot_chat
             if exc.reason != 'not_found' or (held := unadoptable_bot_chat(self.authority, self.actor, title)) is None:
@@ -636,6 +647,8 @@ class AuthorityConnection:
                 # The creation commit runs off the owner loop: a held writer must not freeze
                 # every session behind one new chat (N50).
                 receipt = ref
+                if params.get('fresh_only') is True:
+                    receipt['fresh_title'] = title
                 await tracked_write(self.authority, partial(
                     commit_local_session, store, epoch=self.authority.epoch, receipt=receipt))
                 ref = restore_local_session(self.authority, receipt['session_id'])
@@ -644,7 +657,7 @@ class AuthorityConnection:
                 from gateway.session_policy import accept_launch_hooks, restore_policy
                 policy = restore_policy(store.bindings.receipt(ref.session_id).policy)
                 await asyncio.to_thread(accept_launch_hooks, policy)
-            if title:
+            if title and not params.get('fresh_only'):
                 await tracked_write(self.authority, partial(title_new_session, self.authority, ref, title))
             if hidden:
                 await tracked_write(self.authority, partial(store.sessions.set_hidden, ref.session_id, True))

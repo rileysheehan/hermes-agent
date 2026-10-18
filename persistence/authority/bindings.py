@@ -128,6 +128,9 @@ class NewSessionBinding:
     created_source: Optional[str]
     legacy_session_id: Optional[str] = None
     lineage: Optional[tuple[SessionId, ...]] = None
+    # Fresh-only creation (``fresh_only``): the exact title the serialized write must find unused
+    # and stamp as the user's title; None for every ordinary creation.
+    fresh_title: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require_text(self, ("profile_id", "principal_id", "request_id", "session_id", "route"))
