@@ -42,6 +42,8 @@ def _new_receipt(binding: NewSessionBinding) -> dict:
         receipt["legacy_session_id"] = binding.legacy_session_id
     if binding.lineage is not None:
         receipt["lineage"] = list(binding.lineage)
+    if binding.fresh_title is not None:
+        receipt["fresh_title"] = binding.fresh_title
     return receipt
 
 

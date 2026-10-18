@@ -265,7 +265,8 @@ def commit_local_session(store, *, epoch, receipt, owner=None):
         profile_id=receipt['profile_id'], principal_id=receipt['principal_id'], request_id=receipt['request_id'],
         session_id=receipt['session_id'], route=receipt['route'], entry=receipt['entry'], policy=receipt['policy'],
         created_source=created_surface(receipt['policy']['source']), legacy_session_id=receipt.get('legacy_session_id'),
-        lineage=tuple(receipt['lineage']) if 'lineage' in receipt else None)
+        lineage=tuple(receipt['lineage']) if 'lineage' in receipt else None,
+        fresh_title=receipt.get('fresh_title'))
     if on_create is not None:
         on_create.hold()
     try:
@@ -368,6 +369,8 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     from gateway.session_policy import bind_launch_key, restore_policy, launch_key
     store = authority_persistence(authority)
     if store.sessions.get(sid) is not None:
+        if params.get('fresh_only') is True:
+            raise AuthorityRefusal('admission_conflict')
         saved = store.bindings.receipt(sid)
         original = restore_policy(saved.policy)
         from session_rules.local_create import same_create_retry
