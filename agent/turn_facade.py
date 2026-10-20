@@ -61,7 +61,7 @@ class TurnFacadeMixin:
         # (#84423).
         from agent.background_review import cancel_background_review_for_live_turn
 
-        cancel_background_review_for_live_turn(self)
+        cancel_background_review_for_live_turn(self, superseded=True)
 
         from agent import relay_runtime
         from agent.agent_init_session import agent_interface
