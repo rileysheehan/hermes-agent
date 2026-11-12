@@ -497,9 +497,10 @@ class GatewayPlatformReconcileMixin:
     def _primary_platform_wanted(self, platform, platform_config) -> bool:
         """Boot's and the reconcile's one filter: enabled, and under multiplex only with a credential in
         the default profile's own secrets (a secondary may own the token instead)."""
+        from gateway.config import platform_receives_inbound
         from gateway.run import _platform_has_bot_credential
-        if not platform_config.enabled:
-            return False
+        if not platform_config.enabled or not platform_receives_inbound(platform_config):
+            return False  # send-only (receive: false) is not served here, like a disabled platform
         return not self._multiplex_on() or _platform_has_bot_credential(platform, platform_config)
 
     def _primary_build_print(self, platform, platform_config) -> BuildPrint:
@@ -719,13 +720,14 @@ class GatewayPlatformReconcileMixin:
         print changed; ``_start_one_profile_adapters`` then builds whatever is missing (the restart's
         second half). A retired adapter's claims leave ``claimed``: its own rebuild is not a duplicate."""
         from contextvars import copy_context
+        from gateway.config import platform_receives_inbound
         from gateway.run import _platform_has_bot_credential, _profile_runtime_scope
         profile_map = self._profile_adapters.get(profile_name) or {}
         queued = (getattr(self, "_profile_failed_platforms", None) or {}).get(profile_name) or {}
         built = (getattr(self, "_profile_build_prints", None) or {}).setdefault(profile_name, {})
         with _profile_runtime_scope(profile_home, hydrate_secrets=False):
             wanted_cfg = {p: c for p, c in current.platforms.items()
-                          if c.enabled and _platform_has_bot_credential(p, c)}
+                          if c.enabled and platform_receives_inbound(c) and _platform_has_bot_credential(p, c)}
             ctx = copy_context()
         wanted = await asyncio.to_thread(
             ctx.run, lambda: {p: self._secondary_build_print(profile_home, p, c) for p, c in wanted_cfg.items()})
@@ -804,9 +806,10 @@ class GatewayPlatformReconcileMixin:
     # ``unavailable``: wanted, yet no adapter runs or is queued (no plugin/dependency, refused claim,
     # non-retryable connect failure). Every other state needs nothing a restart would add.
     def _primary_platform_states(self) -> dict:
+        from gateway.config import platform_receives_inbound
         failed = getattr(self, "_failed_platforms", None) or {}
         states = {p.value: ("connected" if p in self.adapters else "retrying" if p in failed
-                            else "disabled" if not c.enabled
+                            else "disabled" if not c.enabled or not platform_receives_inbound(c)
                             else "unavailable" if self._primary_platform_wanted(p, c) else "not_configured")
                   for p, c in self.config.platforms.items()}
         for name in getattr(self, "_primary_blocked_platforms", None) or {}:
@@ -814,7 +817,7 @@ class GatewayPlatformReconcileMixin:
         return states
 
     def _secondary_platform_states(self, profile_name: str) -> dict:
-        from gateway.config import SHARED_LISTENER_MIRROR_PLATFORMS, Platform
+        from gateway.config import SHARED_LISTENER_MIRROR_PLATFORMS, Platform, platform_receives_inbound
         from gateway.run import _platform_has_bot_credential, _profile_runtime_scope
         cfg = (getattr(self, "_profile_configs", None) or {}).get(profile_name)
         home = (self._served_profile_homes or {}).get(profile_name)
@@ -826,7 +829,8 @@ class GatewayPlatformReconcileMixin:
         with _profile_runtime_scope(home, hydrate_secrets=False):
             for p, c in cfg.platforms.items():
                 states[p.value] = (
-                    "connected" if p in live else "retrying" if p in queued else "disabled" if not c.enabled
+                    "connected" if p in live else "retrying" if p in queued
+                    else "disabled" if not c.enabled or not platform_receives_inbound(c)
                     # Served through the default profile's listener / shared ingress (startup's skips).
                     else "shared" if p is Platform.RELAY or p.value in SHARED_LISTENER_MIRROR_PLATFORMS
                     else "unavailable" if _platform_has_bot_credential(p, c) else "not_configured")
