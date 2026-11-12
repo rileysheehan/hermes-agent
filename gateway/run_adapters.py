@@ -24,6 +24,7 @@ from gateway.config import (
     SHARED_LISTENER_MIRROR_PLATFORMS,
     Platform,
     platform_binds_port as _platform_binds_port,
+    platform_receives_inbound,
 )
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
@@ -843,6 +844,9 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         if not _platform_has_bot_credential(platform, platform_config):
             self._drop_from_reconnect_queue(platform, "no bot credential on queued config")
             return
+        if not platform_receives_inbound(platform_config):
+            self._drop_from_reconnect_queue(platform, "receive is false on queued config (send-only)")
+            return
         logger.info("Reconnecting %s (attempt %d)...", platform.value, attempt)
         adapter = None
         try:
@@ -1336,6 +1340,10 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         """Validate and instantiate one eligible secondary platform adapter without connecting."""
         from gateway.run import _platform_has_bot_credential, _profile_runtime_scope
         if not platform_config.enabled:
+            return None
+        if not platform_receives_inbound(platform_config):
+            logger.info("[MULTIPLEX] Profile '%s': not starting the %s adapter: receive is false "
+                        "(send-only; another service receives its updates)", profile_name, platform.value)
             return None
         if platform in profile_map or platform in (
                 (getattr(self, "_profile_failed_platforms", None) or {}).get(profile_name) or {}) or (
