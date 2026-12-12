@@ -9,15 +9,16 @@ from __future__ import annotations
 from agent import resume_prefix_dedupe as rpd
 from agent.turn_facade_lease import admit_durable_turn_lease
 from gateway import session_client_env as sce
-from hermes_state import SessionDB
 from tests.agent.test_resume_prefix_turn import BLOCK, SHA, WAKE, _agent, _build, _receipt, _seed_parent
 from tests.agent.test_resume_prefix_turn import _stub_runtime_main  # autouse fixture
+from tests.fixtures.storage_read import conversation
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401 (autouse)
 
 
 def _turn(tmp_path, *, persist):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     _seed_parent(db)
-    history = db.get_messages_as_conversation("parent")
+    history = conversation(db, "parent")
     agent = _agent(db, "parent")
     admission = admit_durable_turn_lease(
         agent, session_id="parent", relay_turn_id="t1", task_context={"platform": "local", "session_id": "parent"},

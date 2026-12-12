@@ -19,9 +19,18 @@ import gateway.run  # module-level: its first import probes the checkout (home_i
 import gateway.session_controls
 from gateway import session_client_env as sce
 from gateway.session_context import client_env, get_session_env, take_client_env_value
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 ALLOW = ("PAPERCLIP_*", "HERMES_RESUME_UNCHANGED_PREFIX_*", "EXACT_NAME")
+
+@pytest.fixture(autouse=True)
+def _no_inbox_continue(monkeypatch):
+    """v1.0.0's submit first re-resolves a finished inbox run (upstream behaviour, not under test here)."""
+    async def _none(connection, ref):
+        return None
+    import gateway.session_inbox
+    monkeypatch.setattr(gateway.session_inbox, "continue_if_inbox", _none)
+
 
 
 @pytest.fixture(autouse=True)
@@ -126,7 +135,7 @@ def test_scope_binding_reaches_a_thread_that_copies_the_context():
 
 
 def test_child_env_bridge_carries_the_forwarded_values(monkeypatch):
-    from tools.environments.local import _inject_session_context_env
+    from terminal_backends.local import _inject_session_context_env
     sce.stash("s1", "req1", {"PAPERCLIP_API_URL": "http://run", "PAPERCLIP_RUN_ID": "run-1"})
     env = {"PAPERCLIP_RUN_ID": "stale-owner-value", "KEEP": "1"}
     with sce.client_env_scope({"target_session_id": "s1", "request_id": "req1"}):
@@ -138,8 +147,8 @@ def test_child_env_bridge_carries_the_forwarded_values(monkeypatch):
 
 
 def test_forwarded_names_never_persist_in_the_shared_snapshot():
-    from tools.environments.base import BaseEnvironment
-    from tools.environments.base_session_env import _wrap_command_script
+    from terminal_backends.environment import BaseEnvironment
+    from terminal_backends.environment_session_env import _wrap_command_script
 
     class _Env(BaseEnvironment):
         def cleanup(self):
@@ -165,8 +174,12 @@ def test_forwarded_names_never_persist_in_the_shared_snapshot():
 
 class _Authority:
     def __init__(self, db_path, status="queued"):
-        self.db = types.SimpleNamespace(db_path=str(db_path))
+        # The owner finds the profile home through its storage handle's scope.
+        self.persistence = types.SimpleNamespace(scope=types.SimpleNamespace(profile_dir=str(db_path.parent)))
         self.submitted = []
+
+    def authorize(self, actor, ref, permission):  # v1.0.0 submit authorizes first
+        return None
 
     async def submit(self, actor, submission, **kwargs):  # queue_while_restarting (v0.22.5)
         self.submitted.append(submission)
@@ -193,8 +206,10 @@ def _controls(tmp_path, native=True, config="gateway:\n  client_env_passthrough:
     conn._operator = None
     conn._typed_voice_stop = _no_typed_voice_stop
     conn.native_owner = native
+    conn.transport = None  # read by submission() for the announced client label
     conn.subscriptions = {"s1": object()}
     conn._finite_owned = {}
+    conn._admitted_staged, conn.staged_images = {}, {}  # v1.0.0 submit path state
     return conn
 
 

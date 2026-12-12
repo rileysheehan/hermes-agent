@@ -1,24 +1,30 @@
 """Owner-side admission/transport guards for an evaluation's frozen policy."""
 from agent import evaluation_policy as ep
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 
 def policy_for(authority, ref):
     # Read the durable receipt, not a viewer's request or a mutable agent attribute.
-    from hermes_state_local import local_receipt
+    from gateway.session_persistence import authority_persistence
     from gateway.session_policy import restore_policy
-    receipt = local_receipt(authority.db, ref.session_id)
-    return restore_policy(receipt['policy']) if receipt else None
+    binding = authority_persistence(authority).bindings.receipt(ref.session_id)
+    return restore_policy(binding.policy) if binding else None
 
 
 def locked(authority, ref):
     # Non-local production sessions have no local receipt. Missing/corrupt local
-    # receipts still raise from local_receipt; never catch that as "not isolated".
-    live = authority.sessions.get(ref.session_id)
+    # receipts still raise from bindings.receipt; never catch that as "not isolated".
+    live = (getattr(authority, 'sessions', None) or {}).get(ref.session_id)  # no live table: nothing to lock
     if live is None or live.source is None:
         return False
     from gateway.config import Platform
     if live.source.platform != Platform.LOCAL:
+        return False
+    # Isolation is only ever frozen into a creation receipt. A local session with none (a legacy binding
+    # from before receipts, a hand-built live session) cannot be isolated; an undecodable receipt still
+    # raises from policy_for below, so a corrupt one never reads as "not isolated".
+    from gateway.session_persistence import authority_persistence
+    if not authority_persistence(authority).bindings.binding_marks(ref.session_id).policy:
         return False
     policy = policy_for(authority, ref)
     return policy is not None and policy.evaluation_isolation
@@ -59,7 +65,7 @@ def guard_submit(authority, actor, request):
             or not isinstance(request.payload.get('text'), str)
             or request.payload['text'].lstrip().startswith('/')):
         raise RuntimeStoreError('evaluation_policy_locked')
-    from hermes_state_runtime import list_session_admissions
-    rows = list_session_admissions(authority.db, session_id=request.ref.session_id, pending_only=False)
-    if any(row['request_id'] != request.request_id or row['principal_id'] != actor.subject for row in rows):
+    from gateway.session_persistence import authority_persistence
+    rows = authority_persistence(authority).admissions.list(session_id=request.ref.session_id, pending_only=False)
+    if any(row.request_id != request.request_id or row.principal_id != actor.subject for row in rows):
         raise RuntimeStoreError('evaluation_turn_already_admitted')

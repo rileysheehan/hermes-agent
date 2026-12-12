@@ -10,7 +10,7 @@ def refresh_agent_tool_definitions(agent) -> bool:
     from agent.evaluation_policy import active
     if active(agent):
         return False
-    from tools.mcp_tool_agent import refresh_agent_mcp_tools
+    from agent.tool_snapshot import refresh_agent_mcp_tools
     added = refresh_agent_mcp_tools(agent, content_aware=True)
     if added:
         logger.info("Compaction tool refresh added tools: %s", sorted(added))

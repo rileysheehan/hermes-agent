@@ -8,7 +8,6 @@ import copy
 import json
 import os
 from pathlib import Path
-import sqlite3
 import stat
 import sys
 
@@ -17,17 +16,19 @@ import pytest
 from agent import evaluation_policy as ep
 from gateway.session_controls import AuthorityConnection
 from gateway.session_evaluation import policy_for
-from gateway.session_local import create_local_session, stage_local_session
-from gateway.session_local_recovery import local_identity
-from hermes_state_local import POLICY_PREFIX, commit_local_session
-from hermes_state_runtime import RuntimeStoreError
+from gateway.session_local import commit_local_session, create_local_session, stage_local_session
+from persistence.authority.bindings import local_session_id as local_identity
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError, PermanentStoreError
+from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import session_row
 pytest_plugins = ('tests.gateway.test_evaluation_create_retry',)
 
 
 def assert_unpublished(owner, sid, route):
-    assert owner.db.get_session(sid) is None
+    assert owner.persistence.sessions.get(sid) is None
     assert sid not in owner.sessions
-    with owner.db._read_ctx() as conn:
+    with raw_holder(owner.persistence)._read_ctx() as conn:
         assert conn.execute('SELECT 1 FROM state_meta WHERE key=?', (POLICY_PREFIX + sid,)).fetchone() is None
         assert conn.execute('SELECT 1 FROM gateway_routing WHERE session_key=?', (route,)).fetchone() is None
 
@@ -46,9 +47,11 @@ def fail_after_marker(owner, monkeypatch, failure):
         monkeypatch.setattr(os, 'fsync', fail)
         return RuntimeStoreError, lambda: monkeypatch.setattr(os, 'fsync', original)
     table = {'session-insert': 'sessions', 'route-insert': 'gateway_routing', 'policy-insert': 'state_meta'}[failure]
-    owner.db._execute_write(lambda conn: conn.execute(
+    holder = raw_holder(owner.persistence)
+    holder._execute_write(lambda conn: conn.execute(
         f"CREATE TRIGGER abort_creation BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'synthetic insert failure'); END"))
-    return sqlite3.IntegrityError, lambda: owner.db._execute_write(
+    # The storage interface raises the trigger's sqlite3.IntegrityError as its contract error.
+    return PermanentStoreError, lambda: holder._execute_write(
         lambda conn: conn.execute('DROP TRIGGER abort_creation'))
 
 
@@ -68,7 +71,7 @@ async def test_failed_evaluation_quarantines_production_but_can_recover_as_evalu
     before = marker.stat()
     assert ep.enrolled(home, sid)
     for make in (
-        lambda: commit_local_session(owner.db, epoch=owner.epoch, receipt=staged_production),
+        lambda: commit_local_session(owner.persistence, epoch=owner.epoch, receipt=staged_production),
         lambda: create_local_session(owner, actor, params),
     ):
         with pytest.raises(RuntimeStoreError, match='evaluation_isolation_unproven'):
@@ -86,14 +89,14 @@ async def test_failed_evaluation_quarantines_production_but_can_recover_as_evalu
     production = create_local_session(owner, actor, {**params, 'request_id': 'fresh-production'})
     assert policy_for(owner, production).evaluation_isolation is False
     assert not ep.enrolled(home, production.session_id)
-    receipt = copy.deepcopy(owner.db.get_session(production.session_id))
+    receipt = copy.deepcopy(session_row(owner.persistence, production.session_id))
     # Reuse of the quarantined identity is supported only as evaluation, not by deleting its mark.
     recovered = create_local_session(owner, actor, {**params, 'evaluation_isolation': 1})
     assert recovered.session_id == sid
     assert policy_for(owner, recovered).evaluation_isolation is True
     assert ep.enrolled(home, sid)
     assert create_local_session(owner, actor, {**params, 'evaluation_isolation': 1}) == recovered
-    assert owner.db.get_session(production.session_id) == receipt
+    assert session_row(owner.persistence, production.session_id) == receipt
 
 
 @pytest.mark.asyncio
@@ -122,11 +125,12 @@ async def test_creator_process_crash_quarantines_identity_across_cold_recovery(w
     worker = home / 'crashing-creator.py'
     worker.write_text('''import json, os, sys
 from pathlib import Path
-from hermes_state import SessionDB
-from hermes_state_local import commit_local_session
+from gateway.session_local import commit_local_session
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 from agent import evaluation_policy as ep
 request = json.loads(sys.stdin.read())
-db = SessionDB(db_path=Path(request['db']))
+db = open_persistence(profile_scope(home=Path(request['home'])))
 if request['window'] == 'after-enrollment':
     original = ep.enroll
     def crash_after_enrollment(*args):
@@ -134,13 +138,14 @@ if request['window'] == 'after-enrollment':
         os._exit(73)
     ep.enroll = crash_after_enrollment
 else:
-    original_write = db._execute_write
+    holder = raw_holder(db)
+    original_write = holder._execute_write
     def crash_before_commit(fn, *args, **kwargs):
         def callback(conn):
             fn(conn)
             os._exit(73)
         return original_write(callback, *args, **kwargs)
-    db._execute_write = crash_before_commit
+    holder._execute_write = crash_before_commit
 commit_local_session(db, epoch=request['epoch'], receipt=request['receipt'])
 raise AssertionError('crash window not reached')
 ''')
@@ -151,7 +156,7 @@ raise AssertionError('crash window not reached')
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         stdout, stderr = await asyncio.wait_for(child.communicate(json.dumps({
-            'db': str(owner.db.db_path), 'epoch': owner.epoch, 'receipt': staged, 'window': window,
+            'home': str(owner.persistence.scope.profile_dir), 'epoch': owner.epoch, 'receipt': staged, 'window': window,
         }).encode()), timeout=20)
         assert child.returncode == 73, (stdout.decode(), stderr.decode())
     finally:
@@ -200,7 +205,7 @@ async def test_production_requires_positive_absence_not_enrollment_proof(world, 
     # enrolled() intentionally refuses non-regular/unknown proof, but they must
     # not thereby certify the opposite policy as writable.
     with pytest.raises(RuntimeStoreError, match='evaluation_isolation_unproven'):
-        commit_local_session(owner.db, epoch=owner.epoch, receipt=staged)
+        commit_local_session(owner.persistence, epoch=owner.epoch, receipt=staged)
     assert_unpublished(owner, sid, staged['route'])
     if obstruction != 'stat-error':
         marker.lstat()  # refusal preserves even malformed enrollment evidence

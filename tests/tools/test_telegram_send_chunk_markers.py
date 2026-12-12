@@ -17,7 +17,6 @@ import asyncio
 import logging
 import random
 import re
-import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -26,7 +25,7 @@ import pytest
 # Imported at module level: the first import of the gateway runs Hermes' early recovery, which probes the checkout,
 # and the home-I/O guard fails that inside a test body.
 import gateway.run
-import tools.send_message_tool
+import gateway.outbound.send  # noqa: F401
 from gateway.platforms.base import utf16_len
 
 _RESERVED = set("_*[]()~`>#+-=|{}.!")
@@ -137,26 +136,14 @@ def test_the_validator_bites():
     assert _mdv2_problems("> quote\n*b* _i_ `c\\`` [l](https://x.y/a\\)) ||s|| ~t~ __u__") == []
 
 
-@pytest.fixture(autouse=True)
-def _forget_modules_imported_under_the_stub():
-    before = set(sys.modules)
-    yield
-    for name in set(sys.modules) - before:
-        if "telegram" in name:
-            sys.modules.pop(name, None)
-
-
 def _install_telegram_mock(monkeypatch, bot):
-    parse_mode = SimpleNamespace(MARKDOWN_V2="MarkdownV2", HTML="HTML")
-    constants_mod = SimpleNamespace(ParseMode=parse_mode)
-    telegram_mod = SimpleNamespace(Bot=MagicMock(return_value=bot), MessageEntity=lambda **kw: SimpleNamespace(**kw),
-                                   constants=constants_mod)
-    monkeypatch.setitem(sys.modules, "telegram", telegram_mod)
-    monkeypatch.setitem(sys.modules, "telegram.constants", constants_mod)
+    """The plugin's standalone sender over the fake bot; the opt-in rich path is not eligible."""
+    import plugins.platforms.telegram.standalone as standalone
+    import plugins.platforms.telegram.telegram_outbound as outbound
+    monkeypatch.setattr(standalone, "_telegram_bot", lambda token, extra=None: bot)
+    monkeypatch.setattr(outbound, "send_rich_standalone", AsyncMock(return_value=None))
     for var in ("TELEGRAM_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr("gateway.run._gateway_runner_ref", lambda: None, raising=False)
-    monkeypatch.setattr("gateway.platforms.base._detect_macos_system_proxy", lambda: None)
 
 
 def _bot(refuse_invalid=True, transport_error=None):
@@ -178,7 +165,7 @@ def _bot(refuse_invalid=True, transport_error=None):
 
 
 def _send(monkeypatch, message, bot=None):
-    from tools.send_message_tool import _send_telegram
+    from plugins.platforms.telegram.standalone import _send_telegram
     bot = bot or _bot()
     _install_telegram_mock(monkeypatch, bot)
     res = asyncio.run(_send_telegram("tok", "123", message))
@@ -207,7 +194,7 @@ _LONG = "\n\n".join(
 
 
 def test_long_markdown_send_is_valid_in_every_chunk(monkeypatch, caplog):
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, _LONG)
     assert len(sends) >= 2
     _assert_all_formatted(res, sends, caplog)
@@ -219,7 +206,7 @@ def test_long_markdown_send_is_valid_in_every_chunk(monkeypatch, caplog):
 def test_short_message_control_is_one_chunk_without_marker(monkeypatch, caplog):
     from plugins.platforms.telegram.adapter import TelegramAdapter
     msg = "A short reply (no split)."
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, msg)
     _assert_all_formatted(res, sends, caplog)
     assert len(sends) == 1
@@ -241,7 +228,7 @@ def test_exact_limit_boundary(monkeypatch, extra, chunks):
 def test_escape_pair_is_never_cut(monkeypatch, caplog):
     """Marin's case: the formatted dot (``\\.``) sat across the old split, leaving ``.`` unescaped in chunk 2."""
     msg = "a" * 4081 + "." + "b" * 100
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, msg)
     _assert_all_formatted(res, sends, caplog)
     joined = "".join(_MARKER.sub("", kw["text"]) for kw in sends)
@@ -252,7 +239,7 @@ def test_a_bold_span_across_the_split_stays_bold_in_both_chunks(monkeypatch, cap
     """Marin's case: one ``*bold*`` entity cut in two left an unmatched ``*`` in each chunk. It is closed at the end
     of the first and reopened at the start of the second."""
     msg = "**" + "a" * 5000 + "**"
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, msg)
     _assert_all_formatted(res, sends, caplog)
     assert len(sends) == 2
@@ -279,7 +266,7 @@ def test_a_message_that_fits_raw_but_not_formatted_is_split_safely(monkeypatch, 
     """Marin's round-2 case: the raw text fits 4096 units, escaping takes it past the limit, and the raw splitter
     returns one piece. The budget keeps shrinking until the formatted pieces fit; the formatted text is never cut."""
     assert utf16_len(msg) <= 4096
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, msg)
     _assert_all_formatted(res, sends, caplog)
     assert len(sends) >= 2, name
@@ -291,11 +278,11 @@ def test_a_message_that_fits_raw_but_not_formatted_is_split_safely(monkeypatch, 
 def test_when_formatted_chunks_cannot_fit_the_text_goes_escaped_never_cut(monkeypatch, caplog, formatter):
     """The last resort keeps the guarantee: every chunk is escaped literal text (valid, within the limit, nothing
     lost), with a warning; it never falls back to splitting formatted text."""
-    from tools import send_message_senders as senders
-    monkeypatch.setattr(senders, "_mdv2_formatter",
+    from plugins.platforms.telegram import mdv2_split
+    monkeypatch.setattr(mdv2_split, "_mdv2_formatter",
                         (lambda: (lambda text: "x" * 5000)) if formatter == "never fits" else (lambda: None))
     msg = "**Bold** and [a link](https://example.com/x_(y)). `code` > quote! " * 120
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, msg)
     _assert_all_formatted(res, sends, caplog)
     assert len(sends) >= 2
@@ -305,7 +292,7 @@ def test_when_formatted_chunks_cannot_fit_the_text_goes_escaped_never_cut(monkey
 
 def test_bold_prose_across_the_split(monkeypatch, caplog):
     msg = "Intro line.\n\n**" + "a bold sentence that keeps going, " * 160 + "end.** After."
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, msg)
     _assert_all_formatted(res, sends, caplog)
     assert len(sends) >= 2
@@ -316,7 +303,7 @@ def test_split_inside_a_code_fence(monkeypatch, caplog):
     its own line after the fence (Telegram rejects ``` \\(1/2\\) as a fence)."""
     msg = ("Here is the log:\n```python\n"
            + "\n".join(f"x_{n} = call(n, '{n}') * 2  # [{n}]" for n in range(300)) + "\n```\nDone.")
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, msg)
     _assert_all_formatted(res, sends, caplog)
     assert len(sends) >= 2
@@ -341,7 +328,7 @@ def test_literal_parentheses_in_the_body_are_escaped_once(monkeypatch):
     ("every reserved character", "_*[]()~`>#+-=|{}.!\\ " * 400),
 ])
 def test_boundary_kinds_all_parse(monkeypatch, caplog, name, msg):
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, msg)
     _assert_all_formatted(res, sends, caplog)
     assert len(sends) >= 2, name
@@ -395,7 +382,7 @@ def test_html_message_keeps_plain_marker(monkeypatch):
 def test_a_refused_chunk_names_itself_and_writes_no_completion_record(monkeypatch, caplog):
     """When Telegram still refuses a chunk (some other formatting fault), the warning says which chunk of how many
     and the plain retry carries no escapes; the success record is not written."""
-    from tools import send_message_senders as senders
+    from plugins.platforms.telegram import standalone as senders
     bot = MagicMock()
     calls = []
 
@@ -407,7 +394,7 @@ def test_a_refused_chunk_names_itself_and_writes_no_completion_record(monkeypatc
 
     bot.send_message = AsyncMock(side_effect=send_message)
     _install_telegram_mock(monkeypatch, bot)
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res = asyncio.run(senders._send_telegram("tok", "123", _LONG))
     assert res["success"] is True
     n = len([c for c in calls if c.get("parse_mode") == "MarkdownV2"])
@@ -420,7 +407,7 @@ def test_a_refused_chunk_names_itself_and_writes_no_completion_record(monkeypatc
 def test_a_failed_transport_writes_no_completion_record(monkeypatch, caplog):
     """Marin's negative control: a send that fails (not a parse refusal) reports an error and leaves neither a
     fallback warning nor the success record, so the record can never read as delivery when nothing went."""
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, _ = _send(monkeypatch, _LONG, bot=_bot(transport_error="Forbidden: offline transport failure"))
     assert "error" in res and not res.get("success")
     assert "delivered all" not in caplog.text
@@ -437,7 +424,7 @@ def test_a_failure_on_a_later_chunk_writes_no_completion_record(monkeypatch, cap
         return await inner(**kw)
 
     bot.send_message.side_effect = second_fails
-    with caplog.at_level(logging.INFO, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram"):
         res, sends = _send(monkeypatch, _LONG, bot=bot)
     assert not res.get("success") and len(sends) == 2
     assert "delivered all" not in caplog.text

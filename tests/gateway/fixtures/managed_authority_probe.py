@@ -47,7 +47,7 @@ assert not Path(os.environ['HERMES_HOME'], 'plugin-executed').exists()
 assert not tool_search.connections_in_scope(full)
 assert not describe['tools']
 assert set(full_names) <= {'terminal','process_manage','read_file','write_file','patch','search_files'}
-from model_tools import _dispatch_bridge_tool
+from tools.calls import _dispatch_bridge_tool
 bridge_refusals = {}
 for name in ('browser_vault', 'connectors__gmail__send', 'paperclip', 'delegate_task'):
     error, resolved = _dispatch_bridge_tool('tool_call', {'calls':[{'name':name,'arguments':{}}]},
@@ -56,7 +56,7 @@ for name in ('browser_vault', 'connectors__gmail__send', 'paperclip', 'delegate_
     bridge_refusals[name] = json.loads(error)
 allowed_error, allowed = _dispatch_bridge_tool('tool_call',
     {'calls':[{'name':'process_manage','arguments':{'action':'list'}}]}, ['terminal','file'],list(WORKER_DISABLED_TOOLSETS))
-assert allowed_error is None and allowed == ('process_manage', {'action':'list'})
+assert allowed_error is None and tuple(allowed[:2]) == ('process_manage', {'action':'list'})  # v1.0.0 adds a 3rd field
 print(json.dumps({'bridge_refusals':bridge_refusals,'allowed_not_dispatched':allowed,
                  'full':full_names,'visible':visible_names,'search':search,'describe':describe,
     'plugins':sorted(k for k,v in plugin_states.items() if v['enabled']), 'plugin_states':plugin_states,
