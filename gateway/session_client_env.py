@@ -24,7 +24,7 @@ import threading
 import time
 from typing import Any, Iterable, Mapping
 
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +79,14 @@ def select(environ: Mapping[str, str], allow: Iterable[str]) -> dict[str, str]:
 
 
 def profile_gateway_config(authority) -> Mapping[str, Any]:
-    """The owning profile's CURRENT ``gateway`` section (its config.yaml beside the authority's
-    state.db), so a session frozen before a setting existed still follows it. ``{}`` on any failure."""
+    """The owning profile's CURRENT ``gateway`` section (its config.yaml in the authority's
+    profile home), so a session frozen before a setting existed still follows it. ``{}`` on any failure."""
     try:
         from pathlib import Path
         from gateway.run import _load_gateway_config
-        config = _load_gateway_config(Path(authority.db.db_path).resolve().parent / "config.yaml")
+        from gateway.session_persistence import authority_persistence
+        home = Path(authority_persistence(authority).scope.profile_dir)
+        config = _load_gateway_config(home / "config.yaml")
         section = config.get("gateway") if isinstance(config, Mapping) else None
         return section if isinstance(section, Mapping) else {}
     except Exception:  # health: allow BLE001 -- an unreadable config means the defaults

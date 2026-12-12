@@ -14,6 +14,10 @@ Modes (only the FIRST process starts with its implicit session ended; later proc
 import os
 import sys
 
+# Run as a path, sys.path[0] is tests/tools, whose tests/tools/mcp package (v1.0.0's MCP suites) would shadow the SDK.
+_HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.realpath(p or os.curdir) != _HERE]
+
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 

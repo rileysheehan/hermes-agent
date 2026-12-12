@@ -10,7 +10,7 @@ from gateway.session_context import bind_client_env, reset_client_env
 from gateway.session_local import _bypass_policy
 from gateway.session_managed_worker import _worker_env
 from gateway.session_policy import policy_scope
-from tools.environments import local
+from terminal_backends import local
 
 MARKERS = {'PAPERCLIP_API_KEY': 'synthetic-owner', 'PAPERCLIP_TASK_ID': 'synthetic-task',
            'PAPERCLIP_RUN_ID': 'synthetic-run', 'HERMES_RESUME_UNCHANGED_PREFIX_X': 'synthetic-prefix'}
@@ -101,7 +101,7 @@ def test_served_native_child_applies_denial_after_profile_secret_source(tmp_path
     from agent import managed_authority
     monkeypatch.setattr(managed_authority, '_enabled', True)
     monkeypatch.setattr(local, '_is_routed_home', lambda *a: False)
-    monkeypatch.setattr(secret_scope, 'build_profile_secret_scope', lambda *a: {
+    monkeypatch.setattr(secret_scope, 'build_profile_secret_scope', lambda *a, **k: {
         **MARKERS, 'OPENAI_API_KEY': 'synthetic-provider'})
     env = local.served_profile_child_env(base={'PATH': '/usr/bin'}, target_home=tmp_path, inherit_credentials=True)
     assert not any(managed_authority.parent_authority_name(k) for k in env)
@@ -141,7 +141,7 @@ def test_fresh_bootstrap_catalog_and_denial_do_not_load_profile_behavior(tmp_pat
 
 @pytest.mark.parametrize('bad', [None, 'cli', 'follow', 'rules', 'config', 'hooks', 'fresh'])
 def test_owner_refuses_unproven_exclusion_policy(tmp_path, bad):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     request = json.loads(selected(tmp_path).request_json)
     key, value = {None:('exclude_parent_authority','yes'), 'cli':('source','cli'),
                   'follow':('follow_profile_config',True), 'hooks':('accept_hooks',True),
@@ -153,7 +153,7 @@ def test_owner_refuses_unproven_exclusion_policy(tmp_path, bad):
 
 
 def test_owner_without_absolute_home_refuses_exclusion(tmp_path):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     with policy_scope(selected(tmp_path)), pytest.raises(RuntimeStoreError, match='authority_exclusion_unproven'):
         _worker_env(SimpleNamespace(profile_id='unbound'))
 

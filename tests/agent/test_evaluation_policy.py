@@ -15,7 +15,7 @@ from agent.conversation_loop import _refresh_bot_chat_tools
 from agent.conversation_compression import _refresh_agent_tool_definitions
 from gateway import session_policy as sp
 from gateway import session_evaluation as se
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 from run_agent import AIAgent
 
 SID = 'local-' + 'a' * 64
@@ -194,17 +194,17 @@ def test_transport_reconfiguration_is_refused(world, monkeypatch, method):
 
 
 def test_second_admission_and_extended_payload_refuse_before_any_dispatch(world, monkeypatch):
-    import hermes_state_runtime as rt
+    import gateway.session_persistence as sp
     monkeypatch.setattr(se, 'locked', lambda *a: True)
     monkeypatch.setattr(se, 'policy_for', lambda *a: policy(world))
     monkeypatch.setattr(se, 'proof', lambda *a: {})
     authority, actor = SimpleNamespace(db=object()), SimpleNamespace(subject='owner')
     request = SimpleNamespace(ref=SimpleNamespace(session_id=SID), request_id='first',
                               payload={'text': 'synthetic', 'finite': True})
-    monkeypatch.setattr(rt, 'list_session_admissions', lambda *a, **kw: [])
+    monkeypatch.setattr(sp, 'authority_persistence', lambda a: SimpleNamespace(admissions=SimpleNamespace(list=lambda **kw: [])))
     se.guard_submit(authority, actor, request)
-    monkeypatch.setattr(rt, 'list_session_admissions', lambda *a, **kw:
-                        [] if kw.get('pending_only', True) else [{'request_id': 'first', 'principal_id': 'owner'}])
+    monkeypatch.setattr(sp, 'authority_persistence', lambda a: SimpleNamespace(admissions=SimpleNamespace(list=lambda **kw:
+                        [] if kw.get('pending_only', True) else [SimpleNamespace(request_id='first', principal_id='owner')])))
     se.guard_submit(authority, actor, request)  # exact retry remains idempotent
     request.request_id = 'second'
     with pytest.raises(RuntimeStoreError, match='already_admitted'):
@@ -239,8 +239,9 @@ def test_read_only_provider_adoption_requires_the_exact_session_and_dispatch_lat
 
 def test_dispatch_and_discovery_are_fenced_at_the_central_bridge(world, monkeypatch):
     import model_tools
+    import tools.schemas
     run = Mock(side_effect=AssertionError('bridge compute must not run'))
-    monkeypatch.setattr(model_tools, '_compute_tool_definitions', run)
+    monkeypatch.setattr(tools.schemas, '_compute_tool_definitions', run)  # v1.0.0: model_tools re-exports
     with sp.policy_scope(policy(world)):
         assert model_tools.get_tool_definitions() == []
         for tool in ('tool_search', 'tool_describe', 'tool_call'):

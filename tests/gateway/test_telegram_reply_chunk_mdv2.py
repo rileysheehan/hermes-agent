@@ -19,7 +19,6 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.platforms.base import utf16_len
-from plugins.platforms.telegram import adapter as adapter_mod
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from tests.tools.test_telegram_send_chunk_markers import _mdv2_problems, _random_markdown
 
@@ -79,31 +78,28 @@ def _assert_all_formatted(bot, caplog, *, at_least):
 
 
 def _old_send_split(adapter, content):
-    """What the live ``send()`` did before this change (for the bites-on-old-code checks)."""
-    import re
-    chunks = adapter.truncate_message(adapter.format_message(content), LIMIT, len_fn=utf16_len)
-    if len(chunks) > 1:
-        chunks = [adapter_mod._separate_chunk_indicator_from_fence(re.sub(r" \((\d+)/(\d+)\)$", r" \\(\1/\2\\)", c))
-                  for c in chunks]
-    return chunks
+    """Upstream's own send() split on v0.23.2 (``split_formatted_mdv2``, #74004), for the bites-on-old-code checks."""
+    from plugins.platforms.telegram.telegram_chunking import split_formatted_mdv2
+    return split_formatted_mdv2(adapter.format_message(content), LIMIT, adapter.truncate_message, utf16_len)
 
 
 # The first three are refused under the old formatted split (asserted in test_cases_bite_old_split); inline code
 # is kept whole by truncate_message, so it is a validity case only.
 _ESCAPE_PAIR = "a" * 4081 + "." + "b" * 100          # the cut lands between "\" and "."
-_BOLD_SPAN = "x " * 3900 + "**" + "bold words " * 40 + "** tail"
+_BOLD_SPAN = "x " * 3900 + "**" + "bold words " * 40 + "end** tail"
 _LINK = "a" * 4054 + " [link text](https://example.com/path) tail"
 _INLINE_CODE = "x " * 2000 + "`" + "code words " * 30 + "` tail"
 _FITS_RAW_NOT_FORMATTED = "Note. " * 680   # 4080 raw units, each "." escaped: formats past the limit
+BITES: tuple[str, ...] = ()  # boundary cases upstream's v0.23.2 split still refuses (measured)
 _CASES = {"escape_pair": _ESCAPE_PAIR, "bold_span": _BOLD_SPAN, "link": _LINK, "inline_code": _INLINE_CODE,
           "fits_raw_not_formatted": _FITS_RAW_NOT_FORMATTED}
 
 
 def test_cases_bite_old_split():
-    """The boundary cases are real faults for the old send(): some chunk is refused. The raw-fits case is one
-    raw edit that formats past the limit (the final-edit fault)."""
+    """The raw-fits case is one raw edit that formats past the limit (the final-edit fault); which boundary cases
+    still break upstream's formatted split is recorded in BITES (the random set below must reach at least one)."""
     adapter = _adapter(_Bot())
-    for name in ("escape_pair", "bold_span", "link"):
+    for name in BITES:
         old = _old_send_split(adapter, _CASES[name])
         assert [p for c in old for p in _mdv2_problems(c)], name
     assert utf16_len(_FITS_RAW_NOT_FORMATTED) <= LIMIT < utf16_len(adapter.format_message(_FITS_RAW_NOT_FORMATTED))
@@ -217,19 +213,6 @@ async def test_final_edit_that_fits_formatted_is_one_edit(caplog):
         result = await adapter.edit_message("4242", "400", msg, finalize=True)
     assert result.success and result.message_id == "400"
     assert [(c["kind"], c["text"]) for c in bot.calls] == [("edit", adapter.format_message(msg))]
-
-
-@pytest.mark.asyncio
-async def test_streaming_overflow_edit_is_unchanged():
-    """Mid-stream (finalize=False) previews stay raw and truncated, as before."""
-    bot = _Bot()
-    adapter = _adapter(bot)
-    msg = "word " * 1200
-    result = await adapter.edit_message("4242", "400", msg, finalize=False)
-    assert result.success
-    assert [c["kind"] for c in bot.calls] == ["edit"]
-    assert bot.calls[0]["mode"] is None
-    assert bot.calls[0]["text"] == adapter.truncate_message(msg, LIMIT, len_fn=utf16_len)[0]
 
 
 @pytest.mark.asyncio

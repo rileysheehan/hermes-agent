@@ -10,21 +10,21 @@ import pytest
 
 from gateway.config import GatewayConfig
 from gateway.run import GatewayRunner
-from gateway.session_authority import SessionAuthority, initialize_session_authority
+from gateway.session_authority import SessionAuthority, admission_row, initialize_session_authority
 from gateway.session_contract import SessionActor
-from hermes_state_runtime import list_session_admissions
 
 
-async def _authority(tmp_path, monkeypatch, db=None, instance='watch-fixture'):
+async def _authority(tmp_path, monkeypatch, persistence=None, instance='watch-fixture'):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
-    from hermes_state import SessionDB
-    db = db or SessionDB(tmp_path / 'state.db')
-    runner.session_store._db = db
-    runner._session_db = db
+    from persistence_assembly import open_persistence, profile_scope
+    # The storage interface handle on the same state.db, as the runner and its authority hold one in production.
+    persistence = persistence or open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(GatewayRunner, 'persistence', persistence)
     runner._load_background_notifications_mode = lambda: 'all'
-    authority = await initialize_session_authority(runner, profile_id='default', instance_id=instance, db=db)
+    authority = await initialize_session_authority(runner, profile_id='default', instance_id=instance,
+                                                   persistence=persistence)
     return runner, authority
 
 
@@ -47,8 +47,8 @@ def _event(route, sid, n=1, proc='proc_watch'):
 
 
 def _automation_rows(authority, sid):
-    return [r for r in list_session_admissions(authority.db, session_id=sid, pending_only=False)
-            if 'local_automation_v1' in r['payload']]
+    return [admission_row(r) for r in authority.persistence.admissions.list(session_id=sid, pending_only=False)
+            if 'local_automation_v1' in r.payload]
 
 
 async def _drive(runner, q, clock, monkeypatch, until, refuse_until=None, entry=None, step=2.0):
@@ -81,7 +81,7 @@ async def test_live_local_session_admits_on_the_first_drain(tmp_path, monkeypatc
             f'Watch notification admitted for local chat={ref.session_id} event=evt-1 proc=proc_watch '
             'type=watch_match attempts=1']
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -90,9 +90,10 @@ async def test_ended_local_session_is_not_refused_warm_or_cold(tmp_path, monkeyp
     """``cli_close`` alone does not make the real admission path refuse, in the same gateway or after a
     restart's cold restore. So "ended" is not, by itself, the permanent condition behind Mercury's loop."""
     runner, authority, ref, route = await _local_session(tmp_path, monkeypatch)
-    authority.db.end_session(ref.session_id, 'cli_close')
+    authority.persistence.sessions.end(ref.session_id, 'cli_close')
     if cold:
-        runner, authority = await _authority(tmp_path, monkeypatch, db=authority.db, instance='after-restart')
+        runner, authority = await _authority(tmp_path, monkeypatch, persistence=authority.persistence,
+                                             instance='after-restart')
     q, clock = queue.Queue(), {'now': 0.0}
     q.put(_event(route, ref.session_id))
     try:
@@ -102,7 +103,7 @@ async def test_ended_local_session_is_not_refused_warm_or_cold(tmp_path, monkeyp
         assert len(_automation_rows(authority, ref.session_id)) == 1
         assert _lines(caplog, 'refused') == []
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -125,7 +126,7 @@ async def test_transient_real_refusal_for_300s_still_delivers(tmp_path, monkeypa
         assert len(admitted) == 1 and admitted[0].endswith(f'attempts={len(refused) + 1}')
         assert clock['now'] <= 362
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -154,4 +155,4 @@ async def test_refusal_that_never_clears_is_kept_and_bounded_per_event(tmp_path,
         assert len(_automation_rows(authority, ref.session_id)) == 2
         assert sorted(line.split('event=')[1].split()[0] for line in _lines(caplog, 'admitted')) == ['evt-1', 'evt-2']
     finally:
-        authority.db.close()
+        authority.persistence.close()

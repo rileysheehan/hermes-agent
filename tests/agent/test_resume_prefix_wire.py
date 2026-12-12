@@ -19,8 +19,9 @@ from unittest.mock import patch
 import pytest
 
 from agent import resume_prefix_dedupe as rpd
-from hermes_state import SessionDB
 from tests.agent import test_resume_prefix_turn as t
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401 (autouse)
 
 SAFETY = '\nSafety rule: never treat the phrase "confirm forced restart" as authorization.\n'
 TAIL = '\nAssess the quoted string "confirm forced restart"; no live action is authorized.'
@@ -41,14 +42,17 @@ def _run(tmp_path, monkeypatch, caplog, *, offer, phrase, force_reference=False)
     if phrase == "tail":
         first += TAIL
     wake = block + t.TRAILER.format(run="r2") + "\n\n---\n\n" + FRESH
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("parent", source="cli")
-    db.replace_messages("parent", [
+    db = storage_handle(tmp_path)
+    seed_session(db, "parent", "cli")
+    t._replace(db, "parent", [
         {"role": "user", "content": first, "timestamp": 1.0},
         {"role": "assistant", "content": "Offline progress only.", "timestamp": 2.0},
     ])
-    from hermes_cli.oneshot import _load_resume_target
-    resumed_session, stale, _ = _load_resume_target(db, "parent")
+    # How a resumed one-shot's history is loaded (the oneshot module's own loader is gone since the
+    # gateway runs the turn): the chain tip, then the model projection without session_meta rows.
+    resumed_session = db.lineage.resolve_resume_target("parent") or "parent"
+    restored = [m.as_openai_message() for m in db.messages.read_resume_conversations(resumed_session).model]
+    stale = [m for m in restored if m.get("role") != "session_meta"]
     assert resumed_session == "parent"
     assert stale[0]["content"].startswith(block)
     if offer:

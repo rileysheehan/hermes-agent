@@ -12,7 +12,8 @@ from gateway.session_authority import initialize_session_authority
 from gateway.session_contract import SessionActor, Submission
 from gateway.session_local import create_local_session, local_session_info
 from gateway.session_evaluation import guard_submit, guard_method
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.mark.asyncio
@@ -44,11 +45,10 @@ async def test_real_creation_precedes_prewarm_and_cold_resume_preserves_lock(tmp
     with pytest.raises(RuntimeStoreError):
         guard_submit(owner, actor, Submission('one', ref, {'text': '/curator', 'finite': True}, 'queue'))
     # Committed terminal evidence (not just pending rows) prevents a second model turn.
-    from hermes_state_runtime import admit_session_input
-    row = admit_session_input(owner.db, epoch=owner.epoch, principal_id=actor.subject,
-                              session_id=ref.session_id, request_id='one',
-                              payload={'text': 'synthetic', 'finite': True}, intent='queue')
-    owner.db._execute_write(lambda c: c.execute("UPDATE session_admissions SET status='terminal' WHERE admission_id=?", (row['admission_id'],)))
+    row, _ = owner.persistence.admissions.admit(epoch=owner.epoch, principal_id=actor.subject,
+                                                session_id=ref.session_id, request_id='one',
+                                                payload={'text': 'synthetic', 'finite': True}, intent='queue')
+    raw_holder(owner.persistence)._execute_write(lambda c: c.execute("UPDATE session_admissions SET status='terminal' WHERE admission_id=?", (row.admission_id,)))
     with pytest.raises(RuntimeStoreError, match='already_admitted'):
         guard_submit(owner, actor, Submission('two', ref, {'text': 'synthetic', 'finite': True}, 'queue'))
     # New authority restores the policy, never a profile default or an empty mutable cache.
@@ -65,6 +65,15 @@ async def test_real_creation_precedes_prewarm_and_cold_resume_preserves_lock(tmp
     ep.marker_path(tmp_path, ref.session_id).unlink()
     with pytest.raises(RuntimeStoreError, match='unproven'):
         local_session_info(cold, ref)
+    # An undecodable receipt still refuses (never "not isolated"); a local session with no receipt at all (a
+    # legacy binding from before receipts) was never isolated, so its methods are not refused (MER-3128).
+    from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+    key = POLICY_PREFIX + ref.session_id
+    raw_holder(cold.persistence)._execute_write(lambda c: c.execute("UPDATE state_meta SET value='{' WHERE key=?", (key,)))
+    with pytest.raises(RuntimeStoreError):
+        guard_method(cold, ref, 'slash.exec')
+    raw_holder(cold.persistence)._execute_write(lambda c: c.execute('DELETE FROM state_meta WHERE key=?', (key,)))
+    guard_method(cold, ref, 'slash.exec')
 
 
 @pytest.mark.asyncio
@@ -80,7 +89,7 @@ async def test_wrong_provider_refuses_before_session_commit_or_enrollment(tmp_pa
     owner = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='first')
     actor = SessionActor('human', str(tmp_path), frozenset({'session:create','session:read'}), 'wire')
     def census():
-        with owner.db._read_ctx() as c:
+        with raw_holder(owner.persistence)._read_ctx() as c:
             return [tuple(row) for row in c.execute('SELECT id FROM sessions ORDER BY id')]
     before = census()
     with pytest.raises(RuntimeStoreError, match='unproven'):

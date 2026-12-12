@@ -21,9 +21,23 @@ import gateway.run  # module-level: its first import probes the checkout (home_i
 from gateway.session_contract import SessionRef
 from gateway.session_controls import AuthorityConnection
 from gateway import session_finite
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 REF = SessionRef("keely", "s1")
+
+@pytest.fixture(autouse=True)
+def _no_inbox_continue(monkeypatch):
+    """v1.0.0's submit first re-resolves a finished inbox run (upstream behaviour, not under test here)."""
+    async def _none(connection, ref):
+        return None
+    import gateway.session_inbox
+    monkeypatch.setattr(gateway.session_inbox, "continue_if_inbox", _none)
+
+
+
+def _persistence(home):
+    """The owner finds the profile home (its config.yaml) through its storage handle's scope."""
+    return types.SimpleNamespace(scope=types.SimpleNamespace(profile_dir=str(home)))
 
 
 @pytest.fixture(autouse=True)
@@ -48,10 +62,13 @@ class _Store:
     ``script={"cancel": [fn, ...]}`` runs fn(store) on the first, second... call of that point."""
 
     def __init__(self, home, status="queued", generation=None, handle=None, script=None):
-        self.db = types.SimpleNamespace(db_path=str(home / "state.db"))
+        self.persistence = _persistence(home)
         self.status, self.generation, self.handle = status, generation, handle
         self.script = {k: list(v) for k, v in (script or {}).items()}
         self.calls, self.interrupted, self.submitted = [], [], []
+
+    def authorize(self, actor, ref, permission):  # v1.0.0 submit authorizes first
+        return None
 
     def _hook(self, point):
         self.calls.append(point)
@@ -114,8 +131,10 @@ def _conn(tmp_path, *, on=True, native=True, **store):
     conn._operator = None
     conn._typed_voice_stop = _no_typed_voice_stop
     conn.native_owner = native
+    conn.transport = None  # read by submission() for the announced client label
     conn.subscriptions = {"s1": object()}
     conn._finite_owned = {}
+    conn._admitted_staged, conn.staged_images = {}, {}  # v1.0.0 submit path state
     conn._siblings = {}
     return conn
 
@@ -133,7 +152,7 @@ def _stop(conn):
 
 
 def test_setting_is_read_from_the_profile_and_defaults_off(tmp_path):
-    a = types.SimpleNamespace(db=types.SimpleNamespace(db_path=str(tmp_path / "state.db")))
+    a = types.SimpleNamespace(persistence=_persistence(tmp_path))
     assert session_finite.stop_on_disconnect(a) is False
     (tmp_path / "config.yaml").write_text("gateway:\n  finite_stop_on_disconnect: true\n")
     assert session_finite.stop_on_disconnect(a) is True

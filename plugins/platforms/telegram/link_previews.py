@@ -57,3 +57,15 @@ def link_preview_choice(text: Optional[str], skip_hosts: Iterable[str]) -> None 
         return None
     other = next((u for u in urls[1:] if not _skipped(_host(u), skip)), None)
     return other if other else False
+
+
+def preview_for(extra, message, link_preview=None) -> Tuple[bool, Optional[str]]:
+    """``(disable_link_previews, preview_url)`` for one standalone send: the per-message ``link_preview`` wins,
+    then ``extra.disable_link_previews``, then ``extra.link_preview_skip_hosts`` (the adapter's own order)."""
+    if link_preview is not None:
+        return (not link_preview), None
+    extra = extra or {}
+    if extra.get("disable_link_previews"):
+        return True, None
+    choice = link_preview_choice(message, parse_skip_hosts(extra.get("link_preview_skip_hosts")))
+    return choice is False, (choice if isinstance(choice, str) else None)

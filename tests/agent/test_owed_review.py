@@ -186,6 +186,30 @@ def test_exit_settles_a_debt_whose_transcript_is_gone_and_respects_budget_and_fl
     assert br.drain_owed_review(agent, budget=120) is False and _marker("later") is not None
 
 
+def test_exit_reads_the_owed_transcript_through_the_agents_storage_handle(home, monkeypatch):
+    """The agent's store is an ``open_persistence`` handle, which answers no ``SessionDB`` method: the drain must
+    read the transcript through its ``messages`` repository, or every debt is claimed and left owed."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    _cfg(monkeypatch, carry_owed_reviews=True)
+    store = open_persistence(profile_scope(), eager=True)
+    try:
+        assert not hasattr(store, "get_messages_as_conversation")
+        seed_session(store, "killed", "cli")
+        seed_messages(store, "killed", {"role": "user", "content": "do it"}, {"role": "assistant", "content": "done"})
+        _orphan("killed")
+        agent = _exiting_agent(store)
+        agent.persistence = store
+        assert br.drain_owed_review(agent, budget=120) is True
+        (kw,) = agent.spawned
+        assert kw["owed_session"] == "killed"
+        assert [(m["role"], m["content"]) for m in kw["messages_snapshot"]] == [("user", "do it"), ("assistant", "done")]
+        assert _marker("killed") is None
+    finally:
+        store.close()
+
+
 # ── finalize_turn: owed reviews fold in, short turns add up ───────────────────
 
 

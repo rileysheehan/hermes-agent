@@ -20,8 +20,11 @@ import pytest
 from agent import resume_prefix_dedupe as rpd
 from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX
 from agent.turn_facade_lease import admit_durable_turn_lease
-from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage, ReplaceMode
 from tests.agent.test_turn_context import _FakeAgent, _build
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401 (autouse)
 
 BLOCK = "# Agent instructions\n" + ("Keep every approval gate. " * 40)
 SHA = hashlib.sha256(BLOCK.encode()).hexdigest()
@@ -64,7 +67,7 @@ def _compressor():
 def _agent(db, session_id):
     agent = _FakeAgent()
     agent.session_id = session_id
-    agent._session_db = db
+    agent._session_db = agent.persistence = db
     agent.context_compressor = _compressor()
     agent._session_persist_lock = threading.RLock()
     return agent
@@ -81,16 +84,20 @@ def _receipt(agent, ctx):
     }
 
 
+def _replace(db, session_id, messages):
+    db.messages.replace_transcript(session_id, [NewMessage.from_live(m) for m in messages], ReplaceMode.DESTRUCTIVE)
+
+
 def _seed_parent(db):
-    db.create_session("parent", source="cli")
-    db.replace_messages("parent", PARENT)
+    seed_session(db, "parent", "cli")
+    _replace(db, "parent", PARENT)
 
 
 def _rotate(db):
     """Another holder finishes compression: parent ended 'compression', live child holds summary + tail only."""
-    db.end_session("parent", "compression")
-    db.create_session("child", source="cli", parent_session_id="parent")
-    db.replace_messages("child", [
+    db.sessions.end("parent", "compression")
+    seed_session(db, "child", "cli", parent_session_id="parent")
+    _replace(db, "child", [
         {"role": "user", "content": SUMMARY_PREFIX + " earlier work, including the agent instructions"},
         {"role": "assistant", "content": "ok"},
     ])
@@ -98,9 +105,9 @@ def _rotate(db):
 
 def test_rotation_before_uncontended_admission_keeps_the_full_block(tmp_path, opt_in, caplog):
     """Vasco's counterexample: history loaded from the parent, rotation completes, admission does not wait."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     _seed_parent(db)
-    stale = db.get_messages_as_conversation("parent")
+    stale = conversation(db, "parent")
     assert stale[0]["content"].startswith(BLOCK)
     _rotate(db)
     agent = _agent(db, "parent")
@@ -126,9 +133,9 @@ def test_rotation_before_uncontended_admission_keeps_the_full_block(tmp_path, op
 
 
 def test_unrotated_resumed_session_sends_the_reference_with_the_block_in_canonical_rows(tmp_path, opt_in):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     _seed_parent(db)
-    history = db.get_messages_as_conversation("parent")
+    history = conversation(db, "parent")
     agent = _agent(db, "parent")
     admission = admit_durable_turn_lease(
         agent, session_id="parent", relay_turn_id="t1", task_context={"platform": "cli", "session_id": "parent"},
@@ -151,9 +158,9 @@ def test_unrotated_resumed_session_sends_the_reference_with_the_block_in_canonic
 
 
 def test_turn_start_compaction_keeps_the_full_block(tmp_path, opt_in, caplog):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     _seed_parent(db)
-    history = db.get_messages_as_conversation("parent")
+    history = conversation(db, "parent")
     agent = _agent(db, "parent")
     from agent import turn_context_compaction as tcc
     real = tcc.run_turn_start_compaction
@@ -208,9 +215,9 @@ def test_canonical_diagnostic_flags_a_lost_block(opt_in, caplog):
 def test_revision_1_ordering_reproduces_the_loss(tmp_path, opt_in):
     """Control for the harness: deciding on the pre-admission history (revision 1's call site) loses the block
     exactly as Vasco's receipt showed; the same inputs through revision 2's call site keep it (test above)."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     _seed_parent(db)
-    stale = db.get_messages_as_conversation("parent")
+    stale = conversation(db, "parent")
     _rotate(db)
     agent = _agent(db, "parent")
     agent._current_turn_timestamp = 1e9  # revision 1 had no wire projection; the stale rows are untimestamped
@@ -240,7 +247,7 @@ def _full_path_agent(db, monkeypatch, captured):
                         lambda **_kw: SimpleNamespace(chat=SimpleNamespace(completions=_Completions())))
     monkeypatch.setattr("model_tools.get_tool_definitions", lambda *a, **k: [])
     agent = AIAgent(model="test-model", api_key="k", base_url="http://localhost:1/v1", platform="cli",
-                    max_iterations=2, quiet_mode=True, skip_memory=True, session_db=db, session_id="parent")
+                    max_iterations=2, quiet_mode=True, skip_memory=True, persistence=db, session_id="parent")
     agent._disable_streaming = True
     return agent
 
@@ -257,9 +264,9 @@ def _wire_user_texts(request):
 
 @pytest.mark.parametrize("rotated", [True, False])
 def test_full_path_through_the_facade(tmp_path, opt_in, monkeypatch, caplog, rotated):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     _seed_parent(db)
-    stale = db.get_messages_as_conversation("parent")
+    stale = conversation(db, "parent")
     if rotated:
         _rotate(db)
     captured = []
@@ -280,7 +287,7 @@ def test_full_path_through_the_facade(tmp_path, opt_in, monkeypatch, caplog, rot
         assert "wire verified block before the reference in 1/1 requests" in caplog.text
         assert "canonical transcript retains the block" in caplog.text
     # Persisted canonical transcript: every clause of the block is verbatim somewhere the model sees.
-    stored = db.get_messages_as_conversation(agent.session_id)
+    stored = conversation(db, agent.session_id)
     assert any(isinstance(m.get("content"), str) and m["content"].startswith(BLOCK) for m in stored)
     assert "RESTORED" not in caplog.text and "lacks the referenced block" not in caplog.text
     assert isinstance(result, dict)
