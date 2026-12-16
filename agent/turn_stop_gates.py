@@ -1,9 +1,10 @@
 """Text-response stop gates for the conversation turn loop.
 
-When the model stops with a text answer, four gates may instead append the answer as an
+When the model stops with a text answer, five gates may instead append the answer as an
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), verify-on-stop (#65919),
-the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
+the ``pre_verify`` plugin hook after code edits, the kanban worker terminal-tool guard, and a
+background review that answered after a refused memory add (one retry nudge).
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
 this gate from error exits (#61631). Nothing here imports ``agent.conversation_loop`` at
@@ -12,6 +13,7 @@ module level (cycle).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from dataclasses import dataclass
@@ -93,6 +95,48 @@ def _kanban_stop_nudge(agent, messages) -> Optional[str]:
 
 
 _MAX_LSP_TURN_END_NOTES = 3
+
+_MEMORY_REFUSAL_NUDGE = (
+    "The memory tool refused your add above as over the store's limit, so that lesson is NOT saved. "
+    "Retry it once now: ONE memory call whose 'operations' list shortens (patch) or removes the "
+    "stalest entries in current_entries AND adds the lesson. The limit is checked only on the batch result."
+)
+
+
+def _memory_refusal_nudge(agent, messages) -> Optional[str]:
+    """A background review that answers after an over-limit memory refusal, with no successful memory
+    write since, loses that lesson: nudge it once to condense and retry. Over-limit refusals are the
+    store's ``_failure_with_entries`` results (``current_entries`` + ``usage``); the per-turn retry cap's
+    terminal result (``done``), other failures and every non-review turn never count."""
+    if getattr(agent, "_memory_write_origin", None) != "background_review":
+        return None
+    if getattr(agent, "_memory_refusal_nudges", 0):
+        return None
+    start = next((i for i in range(len(messages) - 1, -1, -1)
+                  if isinstance(messages[i], dict) and messages[i].get("role") == "user"), None)
+    if start is None:
+        return None
+    names: dict[Any, Any] = {}
+    pending = False
+    for m in messages[start + 1:]:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    names[tc.get("id")] = (tc.get("function") or {}).get("name")
+        elif m.get("role") == "tool" and (m.get("name") or names.get(m.get("tool_call_id"))) == "memory":
+            try:
+                d = json.loads(m.get("content") or "")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(d, dict):
+                continue
+            if d.get("success") is True or d.get("done"):
+                pending = False   # saved, or the store's per-turn retry cap said stop
+            elif d.get("success") is False and "current_entries" in d and "usage" in d:
+                pending = True
+    return _MEMORY_REFUSAL_NUDGE if pending else None
 
 
 def _late_lsp_verdicts(agent) -> Optional[str]:
@@ -215,6 +259,15 @@ def apply_stop_gates(
             "⚠️ Kanban worker tried to exit without a terminal board call "
             "(kanban_complete/kanban_request_review/kanban_block) — nudging to finish"
         )
+        return verdict
+    _memory_nudge = _memory_refusal_nudge(agent, messages)
+    if _memory_nudge:
+        agent._memory_refusal_nudges = 1
+        final_msg["finish_reason"] = "memory_retry_required"
+        final_msg["_memory_refusal_synthetic"] = True
+        append_message(messages, final_msg)
+        verdict = _continue(_memory_nudge, "_memory_refusal_synthetic")
+        logger.info("memory refusal stop-loop nudge issued: review answered after a refused memory add")
         return verdict
     return StopGateVerdict(
         continue_turn=False, final_response=final_response,
