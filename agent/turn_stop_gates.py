@@ -17,7 +17,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -99,45 +98,40 @@ def _kanban_stop_nudge(agent, messages) -> Optional[str]:
 _MAX_LSP_TURN_END_NOTES = 3
 
 _MEMORY_REFUSAL_NUDGE = (
-    "The memory tool refused your add above as over the store's limit, so that lesson is NOT saved. "
-    "Retry it once now: ONE memory call whose 'operations' list shortens (patch) or removes the "
-    "stalest entries in current_entries AND adds the lesson. The limit is checked only on the batch result."
+    "The memory tool refused your add above as over the store's limit, and that lesson is not in the store as "
+    "written. Retry it once now: ONE memory call whose 'operations' list shortens (patch) or removes the stalest "
+    "entries in current_entries AND adds the lesson. The limit is checked only on the batch result. If you already "
+    "saved a shortened form of it on purpose, say so in one line instead."
 )
 
 
-def _memory_writes(args: dict) -> list[tuple[str, str]]:
-    """(action, text) for each add/replace/patch a memory call asked for (``content``, alias ``new_text``)."""
+def _memory_lessons(args: dict) -> list[str]:
+    """The text a refused memory call tried to store: its adds; failing those its replace/patch text."""
     ops = args.get("operations")
     ops = [op for op in ops if isinstance(op, dict)] if isinstance(ops, list) else [args]
-    out = []
+    texts = {a: [] for a in ("add", "replace", "patch")}
     for op in ops:
         text = op.get("content") or op.get("new_text")
-        if op.get("action") in ("add", "replace", "patch") and isinstance(text, str) and text.strip():
-            out.append((op["action"], text))
-    return out
+        if op.get("action") in texts and isinstance(text, str) and text.strip():
+            texts[op["action"]].append(text.strip())
+    return texts["add"] or texts["replace"] or texts["patch"]
 
 
-def _words(text: str) -> set:
-    return set(re.findall(r"\w+", text.lower()))
-
-
-def _memory_refusals(messages) -> tuple[list[dict], list[dict]]:
-    """This review turn's over-limit memory refusals, split into (unsaved, settled).
-
-    A refusal is the store's ``_failure_with_entries`` result (``success: false`` + ``current_entries`` + ``usage``)
-    and is bound to ITS call: the store (``target``) and the lesson text it tried to write. It is saved only when a
-    later call to the SAME store is applied (``success: true``, not ``staged``) and writes text carrying at least
-    half the lesson's words: a write to the other store, an unrelated entry or a batch staged for approval leaves it
-    unsaved. The per-turn retry cap's terminal result (``success: false`` + ``done``) settles every open refusal as
-    given up, so the cap is never nudged past. The turn starts after its last real user row (a retry nudge is not)."""
+def _memory_refusals(messages) -> list[dict]:
+    """This review turn's over-limit memory refusals, each bound to ITS call: the store (``target``), the lesson
+    text it tried to store, whether the SAME store applied a write afterwards (``success: true``, not ``staged``)
+    and whether the per-turn retry cap ended it (``success: false`` + ``done``). A refusal is the store's
+    ``_failure_with_entries`` result (``success: false`` + ``current_entries`` + ``usage``). The turn starts after
+    its last real user row (a retry nudge is not). Whether the lesson was saved is NOT decided here: proposed
+    operation text proves nothing (a batch can add then remove it, a rewrite can reverse it);
+    :func:`_memory_refusal_status` reads the committed store."""
     start = next((i for i in range(len(messages) - 1, -1, -1)
                   if isinstance(messages[i], dict) and messages[i].get("role") == "user"
                   and not messages[i].get("_memory_refusal_synthetic")), None)
     if start is None:
-        return [], []
+        return []
     calls: dict[Any, tuple[Any, dict]] = {}
-    unsaved: list[dict] = []
-    settled: list[dict] = []
+    refusals: list[dict] = []
     for m in messages[start + 1:]:
         if not isinstance(m, dict):
             continue
@@ -164,56 +158,77 @@ def _memory_refusals(messages) -> tuple[list[dict], list[dict]]:
         if not isinstance(d, dict):
             continue
         target = args.get("target") or "memory"
-        writes = _memory_writes(args)
         if d.get("success") is False and d.get("done"):
-            settled += [dict(r, outcome="retry_cap") for r in unsaved]
-            unsaved = []
+            for r in refusals:
+                r["capped"] = True
         elif d.get("success") is False and "current_entries" in d and "usage" in d:
-            lesson = " ".join(t for a, t in writes if a == "add") or " ".join(t for _a, t in writes)
-            unsaved.append({"call": m.get("tool_call_id"), "target": target, "words": _words(lesson)})
+            refusals.append({"call": m.get("tool_call_id"), "target": target, "lessons": _memory_lessons(args),
+                             "applied": False, "capped": False})
         elif d.get("success") is True and not d.get("staged") and not d.get("proposal_staged"):
-            still = []
-            for r in unsaved:
-                hit = next(((a, t) for a, t in writes if r["target"] == target and r["words"]
-                            and len(r["words"] & _words(t)) * 2 >= len(r["words"])), None)
-                if hit:
-                    sha = hashlib.sha256(hit[1].strip().encode()).hexdigest() if hit[0] != "patch" else "-"
-                    settled.append(dict(r, outcome="saved", by=m.get("tool_call_id"), action=hit[0], sha=sha))
-                else:
-                    still.append(r)
-            unsaved = still
-    return unsaved, settled
+            for r in refusals:
+                if r["target"] == target:
+                    r["applied"] = True
+    return refusals
+
+
+def _committed_entries(target: str) -> Optional[list[str]]:
+    """The store's entries as committed on disk now, or None when they cannot be read."""
+    try:
+        from tools.memory_tool_store import MemoryStore
+
+        path = MemoryStore._path_for(target)
+        return MemoryStore._read_file(path) if path.exists() else []
+    except Exception:
+        logger.debug("memory refusal gate could not read the %s store", target, exc_info=True)
+        return None
+
+
+def _memory_refusal_status(r: dict) -> tuple[str, str]:
+    """(status, detail) of one refusal against the committed store.
+
+    ``saved``: every lesson text survives verbatim inside an entry of its own store now (detail: that entry's
+    sha256, or the last one's when there are several). ``unverified``: not found, but the same store applied a
+    write after the refusal (a rewrite or condensation that cannot be checked). ``retry_cap`` / ``review_ended``:
+    nothing applied to that store."""
+    entries = _committed_entries(r["target"]) if r["lessons"] else None
+    if entries is not None:
+        hits = [next((e for e in entries if lesson in e), None) for lesson in r["lessons"]]
+        if all(hits):
+            return "saved", hashlib.sha256(hits[-1].strip().encode()).hexdigest()
+    if r["applied"]:
+        return "unverified", "store_unreadable" if r["lessons"] and entries is None else "rewritten"
+    return ("retry_cap" if r["capped"] else "review_ended"), ""
 
 
 def _memory_refusal_nudge(agent, messages) -> Optional[str]:
-    """A background review that answers while a memory refusal of this turn is still unsaved loses that lesson:
-    nudge it once to condense and retry. Every stop logs one evidence line per refusal settled since the last
-    stop (``refused memory add saved: target=… action=… entry_sha256=…`` — add/replace store that text, stripped,
-    as one entry; a patch splices it, so ``-``), and the final stop logs what is still unsaved. Review forks only."""
+    """A background review that answers while a refused lesson of this turn is not in its store as written:
+    nudge it once to retry (never past the store's retry cap). When the review ends, log one evidence line per
+    refusal, judged from the committed store: ``refused memory add saved: target=… entry_sha256=…``,
+    ``refused memory add unverified: target=… reason=…`` or ``refused memory add unsaved: target=…
+    reason=retry_cap|review_ended``. Review forks only."""
     if getattr(agent, "_memory_write_origin", None) != "background_review":
         return None
-    unsaved, settled = _memory_refusals(messages)
+    refusals = _memory_refusals(messages)
+    if not refusals:
+        return None
+    statuses = [(r, *_memory_refusal_status(r)) for r in refusals]
+    if not getattr(agent, "_memory_refusal_nudges", 0) and any(s in ("unverified", "review_ended")
+                                                                 for _r, s, _d in statuses):
+        return _MEMORY_REFUSAL_NUDGE
     logged = getattr(agent, "_memory_refusal_logged", None)
     if not isinstance(logged, set):
         logged = agent._memory_refusal_logged = set()
-    for r in settled:
+    for r, status, detail in statuses:
         if r["call"] in logged:
             continue
         logged.add(r["call"])
-        if r["outcome"] == "saved":
-            logger.info("refused memory add saved: target=%s action=%s entry_sha256=%s",
-                        r["target"], r["action"], r["sha"])
+        if status == "saved":
+            logger.info("refused memory add saved: target=%s entry_sha256=%s", r["target"], detail)
+        elif status == "unverified":
+            logger.info("refused memory add unverified: target=%s reason=%s", r["target"], detail)
         else:
-            logger.info("refused memory add unsaved: target=%s reason=retry_cap", r["target"])
-    if not unsaved:
-        return None
-    if getattr(agent, "_memory_refusal_nudges", 0):
-        for r in unsaved:
-            if r["call"] not in logged:
-                logged.add(r["call"])
-                logger.info("refused memory add unsaved: target=%s reason=review_ended", r["target"])
-        return None
-    return _MEMORY_REFUSAL_NUDGE
+            logger.info("refused memory add unsaved: target=%s reason=%s", r["target"], status)
+    return None
 
 
 def _late_lsp_verdicts(agent) -> Optional[str]:

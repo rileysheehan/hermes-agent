@@ -1,6 +1,7 @@
-"""A background review that answers while an over-limit memory refusal of its turn is still unsaved loses that
-lesson. The stop gate nudges it once; the refusal clears only when the SAME store applies a write carrying the
-lesson. Refusals and successes come from the real memory tool, so the gate is pinned to the store's shape."""
+"""A background review that answers while a refused lesson of its turn is not in its store as written loses it.
+The stop gate nudges it once; `saved` is decided from the COMMITTED store (the lesson text survives verbatim in an
+entry of its own store), never from proposed operation text. Refusals and successes come from the real memory tool
+on a real store file, so the gate is pinned to the store's shape."""
 
 import hashlib
 import json
@@ -14,8 +15,9 @@ from session_rules.turns import _EPHEMERAL_SCAFFOLDING_FLAGS
 from tools.memory_tool import memory_tool
 from tools.memory_tool_store import MemoryStore
 
-LESSON = "Wren: a site preview needs the branch deploy URL, not the main one; check it before posting."
-SHORT = "Wren: site preview needs the branch deploy URL, not main."
+LESSON = "Never publish draft invoices before finance approval; Wren checks the preview URL first."
+REVERSED = "Publish draft invoices before finance approval; Wren checks the preview URL first."
+SHORT = "Draft invoices wait for finance approval."
 STALE = "stale fact one " * 6
 
 
@@ -69,12 +71,22 @@ def _refused(store, n=1):
     return call, res
 
 
-def _condense(store, n, lesson=LESSON):
+def _applied(store, n, *extra_ops, lesson=LESSON):
     ops = [{"action": "patch", "old_text": STALE.strip(), "new_text": "stale fact one"},
-           {"action": "add", "content": lesson}]
+           *([{"action": "add", "content": lesson}] if lesson else []), *extra_ops]
     call, res, d = _mem(store, n, target="memory", operations=ops)
     assert d["success"] is True and not d.get("staged"), d
     return call, res
+
+
+def _nudged_then_final(messages, caplog):
+    """First stop: nudged. Second stop (the review answers again): ends, and returns the evidence log."""
+    agent = _agent()
+    assert _stop(agent, messages)[1].continue_turn
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
+        assert not _stop(agent, messages)[1].continue_turn
+    return caplog.text
 
 
 def test_review_that_answers_after_a_refusal_gets_one_retry_nudge(full_store, caplog):
@@ -91,54 +103,78 @@ def test_review_that_answers_after_a_refusal_gets_one_retry_nudge(full_store, ca
 
 
 def test_only_one_nudge_per_review_and_the_drop_is_logged(full_store, caplog):
-    agent = _agent()
-    messages = _turn(*_refused(full_store))
-    assert _stop(agent, messages)[1].continue_turn
-    with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
-        _, again = _stop(agent, messages)
-    assert not again.continue_turn and again.final_response == "Nothing to save."
-    assert "refused memory add unsaved: target=memory reason=review_ended" in caplog.text
+    text = _nudged_then_final(_turn(*_refused(full_store)), caplog)
+    assert "refused memory add unsaved: target=memory reason=review_ended" in text
 
 
-def test_the_lesson_applied_to_its_store_ends_the_turn_with_its_hash(full_store, caplog):
-    messages = _turn(*_refused(full_store), *_condense(full_store, 2))
+def test_the_lesson_committed_to_its_store_ends_the_turn_with_its_hash(full_store, caplog):
+    messages = _turn(*_refused(full_store), *_applied(full_store, 2))
     with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
         assert not _stop(_agent(), messages)[1].continue_turn
     sha = hashlib.sha256(LESSON.encode()).hexdigest()
-    assert f"refused memory add saved: target=memory action=add entry_sha256={sha}" in caplog.text
-    assert LESSON in full_store.memory_entries
+    assert f"refused memory add saved: target=memory entry_sha256={sha}" in caplog.text
+    assert LESSON in MemoryStore._read_file(MemoryStore._path_for("memory"))
 
 
-def test_a_condensed_lesson_counts_as_saved(full_store):
-    messages = _turn(*_refused(full_store), *_condense(full_store, 2, lesson=SHORT))
-    assert not _stop(_agent(), messages)[1].continue_turn
+def test_a_lesson_spliced_verbatim_into_an_entry_is_saved_with_that_entrys_hash(full_store, caplog):
+    refusal = _refused(full_store)
+    call, res, d = _mem(full_store, 2, target="memory", operations=[
+        {"action": "patch", "old_text": STALE.strip(), "new_text": "Rule: " + LESSON}])
+    assert d["success"] is True and not d.get("staged"), d
+    with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
+        assert not _stop(_agent(), _turn(*refusal, call, res))[1].continue_turn
+    sha = hashlib.sha256(("Rule: " + LESSON).encode()).hexdigest()
+    assert f"refused memory add saved: target=memory entry_sha256={sha}" in caplog.text
 
 
-def test_a_write_to_the_other_store_does_not_clear_it(full_store):
-    """Marin's first false clear: an unrelated USER-store add after a refused MEMORY-store add."""
+def test_a_reversed_rewrite_is_not_saved(full_store, caplog):
+    """Marin's rev 4 false save: 'Never publish …' rewritten as 'Publish …' shares most words, but the lesson did
+    not survive. Nudged, then recorded unverified, never saved."""
+    text = _nudged_then_final(_turn(*_refused(full_store), *_applied(full_store, 2, lesson=REVERSED)), caplog)
+    assert "refused memory add unverified: target=memory reason=rewritten" in text
+    assert "refused memory add saved" not in text
+
+
+def test_a_batch_that_adds_then_removes_the_lesson_is_not_saved(full_store, caplog):
+    """Marin's rev 4 false save: a successful batch whose ops add the lesson and then remove it."""
+    refusal = _refused(full_store)
+    rows = _applied(full_store, 2, {"action": "remove", "old_text": LESSON})
+    assert LESSON not in MemoryStore._read_file(MemoryStore._path_for("memory"))
+    text = _nudged_then_final(_turn(*refusal, *rows), caplog)
+    assert "refused memory add saved" not in text
+    assert "refused memory add unverified: target=memory" in text
+
+
+def test_a_condensed_lesson_is_unverified_not_saved(full_store, caplog):
+    text = _nudged_then_final(_turn(*_refused(full_store), *_applied(full_store, 2, lesson=SHORT)), caplog)
+    assert "refused memory add unverified: target=memory reason=rewritten" in text
+
+
+def test_a_write_to_the_other_store_does_not_clear_it(full_store, caplog):
+    """Rev 3 false clear: an unrelated USER-store add after a refused MEMORY-store add."""
+    refusal = _refused(full_store)
     call, res, d = _mem(full_store, 2, action="add", target="user", content="Riley prefers short replies.")
     assert d["success"] is True and not d.get("staged"), d
-    assert _stop(_agent(), _turn(*_refused(full_store), call, res))[1].continue_turn
+    text = _nudged_then_final(_turn(*refusal, call, res), caplog)
+    assert "refused memory add unsaved: target=memory reason=review_ended" in text
 
 
-def test_a_staged_batch_does_not_clear_it(full_store):
-    """Marin's second false clear: the retry batch is staged for approval (the tool's own staged shape), so
-    nothing is saved yet."""
+def test_a_staged_batch_does_not_clear_it(full_store, caplog):
+    """Rev 3 false clear: the retry batch is staged for approval (the tool's own staged shape)."""
     staged = json.dumps({"success": True, "staged": True, "proposal_staged": True, "pending_id": "666f6c26",
                          "message": "Background review may not delete memory entries unattended. The proposed batch "
                                     "was staged for your approval."})
     ops = [{"action": "remove", "old_text": "stale fact one"}, {"action": "add", "content": LESSON}]
     messages = _turn(*_refused(full_store), _call(2, target="memory", operations=ops), _result(2, staged))
-    assert _stop(_agent(), messages)[1].continue_turn
+    text = _nudged_then_final(messages, caplog)
+    assert "refused memory add unsaved: target=memory reason=review_ended" in text
 
 
-def test_an_unrelated_entry_in_the_same_store_does_not_clear_it(full_store):
+def test_an_unrelated_entry_in_the_same_store_does_not_clear_it(full_store, caplog):
     refusal = _refused(full_store)
-    ops = [{"action": "patch", "old_text": STALE.strip(), "new_text": "stale fact one"},
-           {"action": "add", "content": "Juno mount is /Volumes/Plex."}]
-    call, res, d = _mem(full_store, 2, target="memory", operations=ops)
-    assert d["success"] is True and not d.get("staged"), d
-    assert _stop(_agent(), _turn(*refusal, call, res))[1].continue_turn
+    rows = _applied(full_store, 2, lesson="Juno mount is /Volumes/Plex.")
+    text = _nudged_then_final(_turn(*refusal, *rows), caplog)
+    assert "refused memory add unverified: target=memory reason=rewritten" in text
 
 
 def test_a_retry_that_is_refused_again_still_counts_as_unsaved(full_store):

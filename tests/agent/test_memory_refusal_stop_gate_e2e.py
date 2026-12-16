@@ -88,7 +88,7 @@ def test_refused_review_is_nudged_and_the_retry_lands(review_fork, caplog, monke
     assert tools[1]["success"] is True and not tools[1].get("staged"), tools[1]
     assert LESSON in store.memory_entries
     sha = hashlib.sha256(LESSON.encode()).hexdigest()
-    assert f"refused memory add saved: target=memory action=add entry_sha256={sha}" in caplog.text
+    assert f"refused memory add saved: target=memory entry_sha256={sha}" in caplog.text
     nudged = [m for m in result["messages"] if m.get("_memory_refusal_synthetic")]
     assert [m["role"] for m in nudged] == ["assistant", "user"]   # flagged: persistence skips both
     assert result["final_response"] == "Saved the lesson."
