@@ -199,6 +199,41 @@ def test_retry_cap_terminal_result_is_not_nudged(full_store, caplog):
     assert "refused memory add unsaved: target=memory reason=retry_cap" in caplog.text
 
 
+def test_the_retry_cap_after_an_unrelated_same_store_write_is_not_nudged(full_store, caplog):
+    """Marin's rev 5 case: refusal, an unrelated applied write to the same store, then the tool's terminal
+    retry-cap result. The cap is terminal: no nudge, logged as retry_cap."""
+    refusal = _refused(full_store)
+    unrelated = _applied(full_store, 2, lesson="Juno mount is /Volumes/Plex.")
+    rows = []
+    for n in range(3, 7):
+        call, res, d = _mem(full_store, n, action="add", target="memory", content=LESSON)
+        rows += [call, res]
+        if d.get("done"):
+            break
+    assert json.loads(rows[-1]["content"]).get("done") is True and json.loads(rows[-1]["content"])["success"] is False
+    with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
+        assert not _stop(_agent(), _turn(*refusal, *unrelated, *rows))[1].continue_turn
+    assert "refused memory add unsaved: target=memory reason=retry_cap" in caplog.text
+    assert "memory refusal stop-loop nudge issued" not in caplog.text
+
+
+def test_a_lesson_on_disk_stays_saved_even_after_the_retry_cap(full_store, caplog):
+    """The cap never downgrades a verified save: the lesson committed, then later adds hit the cap."""
+    refusal = _refused(full_store)
+    saved = _applied(full_store, 2)
+    rows = []
+    for n in range(3, 8):
+        call, res, d = _mem(full_store, n, action="add", target="memory", content="x" * 150 + str(n))
+        rows += [call, res]
+        if d.get("done"):
+            break
+    assert json.loads(rows[-1]["content"]).get("done") is True and json.loads(rows[-1]["content"])["success"] is False
+    with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
+        assert not _stop(_agent(), _turn(*refusal, *saved, *rows))[1].continue_turn
+    sha = hashlib.sha256(LESSON.encode()).hexdigest()
+    assert f"refused memory add saved: target=memory entry_sha256={sha}" in caplog.text
+
+
 def test_no_match_failure_is_not_an_over_limit_refusal(full_store):
     call, res, d = _mem(full_store, 1, action="remove", target="memory", old_text="nothing like this")
     assert d["success"] is False and "usage" not in d, d

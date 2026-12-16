@@ -187,17 +187,20 @@ def _memory_refusal_status(r: dict) -> tuple[str, str]:
     """(status, detail) of one refusal against the committed store.
 
     ``saved``: every lesson text survives verbatim inside an entry of its own store now (detail: that entry's
-    sha256, or the last one's when there are several). ``unverified``: not found, but the same store applied a
-    write after the refusal (a rewrite or condensation that cannot be checked). ``retry_cap`` / ``review_ended``:
-    nothing applied to that store."""
+    sha256, or the last one's when there are several). ``retry_cap``: not found and the store's per-turn retry cap
+    ended it; the cap is terminal, so it wins over an earlier applied write and is never nudged past.
+    ``unverified``: not found, but the same store applied a write after the refusal (a rewrite or condensation that
+    cannot be checked). ``review_ended``: nothing applied to that store."""
     entries = _committed_entries(r["target"]) if r["lessons"] else None
     if entries is not None:
         hits = [next((e for e in entries if lesson in e), None) for lesson in r["lessons"]]
         if all(hits):
             return "saved", hashlib.sha256(hits[-1].strip().encode()).hexdigest()
+    if r["capped"]:
+        return "retry_cap", ""
     if r["applied"]:
         return "unverified", "store_unreadable" if r["lessons"] and entries is None else "rewritten"
-    return ("retry_cap" if r["capped"] else "review_ended"), ""
+    return "review_ended", ""
 
 
 def _memory_refusal_nudge(agent, messages) -> Optional[str]:
