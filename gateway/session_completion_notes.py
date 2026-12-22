@@ -89,6 +89,11 @@ def _wakes_unviewed_parent(authority, session_id, live, descriptor):
     failed = descriptor.get('wakes_parent')
     if not (failed or descriptor.get('resumes_parent')) or _closed_by_user(authority, session_id):
         return False
+    from agent.session_source import RUN_SOURCES
+    from gateway.session_policy import policy_for_source
+    policy = policy_for_source(authority.runner, live.source)
+    if policy is not None and policy.source in RUN_SOURCES:
+        return False  # a stopped or finished run: its late result waits for the next run, never starts one
     if not failed:
         return True
     if live.unattended_wakes >= UNATTENDED_WAKE_LIMIT:

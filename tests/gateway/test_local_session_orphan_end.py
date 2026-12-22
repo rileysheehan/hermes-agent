@@ -462,7 +462,7 @@ async def test_a_watch_match_after_close_and_restart_is_noted_on_the_ended_sessi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source, finished, stopped', [('oneshot', False, True), ('oneshot', True, False), ('gui', False, False)])
+@pytest.mark.parametrize('source, finished, stopped', [('oneshot', False, True), ('oneshot', True, False), ('tool', False, True), ('gui', False, False)])
 async def test_a_killed_oneshot_client_stops_its_running_turn(tmp_path, monkeypatch, source, finished, stopped):
     """A one-shot client killed without a Stop never reattaches: its running turn is interrupted. A finished
     one-shot turn and interactive sources (#106742) are left alone."""
