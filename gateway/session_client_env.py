@@ -2,8 +2,7 @@
 
 A ``chat -q`` client used to run its agent in its own process, so an orchestrator that launches one
 run per wake could hand that run per-run values through the environment: the run's API URL, its
-short-lived credential, the issue it is working (Paperclip's ``PAPERCLIP_*``), or an opt-in such as
-``HERMES_RESUME_UNCHANGED_PREFIX_*``. Now the profile's gateway runs the turn, and its tools inherit
+short-lived credential, the issue it is working (Paperclip's ``PAPERCLIP_*``). Now the profile's gateway runs the turn, and its tools inherit
 the gateway's environment, never the client's.
 
 ``gateway.client_env_passthrough`` (default empty: nothing is forwarded) lists the names a finite

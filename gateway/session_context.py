@@ -13,13 +13,19 @@ from typing import Any, Iterator
 # "Never set here" (falls back to os.environ for CLI/cron) vs "" = explicitly cleared (no fallback).
 _UNSET: Any = object()
 
-# Process-level latch: has set_session_vars() ever bound a session?  When engaged, the subprocess
-# env bridge treats ContextVars as authoritative and an _UNSET var as "no session in THIS task".
+# Once engaged, the subprocess env bridge treats ContextVars as authoritative and an
+# _UNSET var as "no session in THIS task".
 _session_context_engaged: bool = False
 
 
+def engage_session_context() -> None:
+    """Mark this process as a session host before a turn can write the shared env mirror."""
+    global _session_context_engaged
+    _session_context_engaged = True
+
+
 def session_context_engaged() -> bool:
-    """True if any session has been bound via set_session_vars in this process."""
+    """Whether unbound readers must ignore the process-wide session mirror."""
     return _session_context_engaged
 
 
@@ -101,6 +107,18 @@ def set_current_session_id(session_id: str) -> None:
 
 
 @contextmanager
+def mask_session_context() -> Iterator[None]:
+    """Hide the asking turn and stale env fallback during delivery, keeping the profile."""
+    engage_session_context()
+    tokens = [var.set("") for var in _VAR_MAP.values() if var is not _SESSION_PROFILE]
+    try:
+        yield
+    finally:
+        for token in reversed(tokens):
+            token.var.reset(token)
+
+
+@contextmanager
 def scoped_current_session_id(session_id: str | None = None) -> Iterator[None]:
     """Bind a task-local session id and restore the prior value on exit; never touches
     ``os.environ``.  ``session_id=None`` is a pure save/restore boundary."""
@@ -174,8 +192,7 @@ def set_session_vars(
     ``""`` / omitted (default-deny, #98619).  ``None`` leaves the var at ``_UNSET`` ("never
     declared"), which ``session_history_delivery_supported()`` treats as NOT capable — an omitted declaration
     cannot grant wake authority."""
-    global _session_context_engaged
-    _session_context_engaged = True
+    engage_session_context()
     values = (
         platform, source, chat_id, chat_type, chat_name, thread_id, user_id, user_id_alt,
         user_name, scope_id, session_key, session_id, ui_session_id, message_id, profile,
@@ -234,6 +251,13 @@ def bound_turn_origin() -> str | None:
     return event.turn_origin() if event is not None else None
 
 
+def bound_turn_client() -> dict[str, Any] | None:
+    """``MessageEvent.turn_client`` override recorded when a steer/redirect joined this turn."""
+    event = _SESSION_TURN_EVENT.get()
+    reader = getattr(event, "turn_client", None)
+    return reader() if callable(reader) else None
+
+
 def bound_webhook_delivery_platforms() -> tuple[str, ...] | None:
     """``MessageEvent.webhook_delivery_platforms`` of the turn this context runs, ``None`` with no
     turn bound or for a turn no webhook route produced."""
@@ -277,15 +301,6 @@ def reset_client_env(token) -> None:
 def client_env() -> dict:
     """The forwarded client env of the turn executing in this context (``{}`` when none)."""
     return dict(_CLIENT_ENV.get() or {})
-
-
-def take_client_env_value(name: str) -> str | None:
-    """Read-once accessor for an opt-in a turn consumes exactly once (MER-646's resume prefix): the
-    value is removed from this turn's binding, so a later read in the same turn sees nothing."""
-    forwarded = _CLIENT_ENV.get()
-    if not forwarded or name not in forwarded:
-        return None
-    return forwarded.pop(name)
 
 
 # Surfaces that are not a human chat channel (gateway binds HERMES_SESSION_PLATFORM, CLI/TUI/

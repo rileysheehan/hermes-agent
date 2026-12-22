@@ -17,7 +17,7 @@ CREATE_FIELDS = frozenset({'request_id', 'source', 'cwd', 'model', 'toolsets',
                            'yolo', 'safe_mode', 'ignore_user_config',
                            'skills', 'checkpoints', 'accept_hooks', 'pass_session_id', 'follow_profile_config',
                            'service_tier', 'cwd_explicit', 'run_budget', 'verbose', 'row_cwd', 'project_id',
-                           'client_env', 'client', 'evaluation_isolation', 'fresh_only', 'exclude_parent_authority'})
+                           'client_env', 'client'})
 # Sections a ``follow_profile_config`` session re-reads from the owning profile's CURRENT config each
 # turn (main's Bot Chat row), credentials included: a frozen key never crosses a profile route change.
 FOLLOW_MODEL_SECTIONS = ('model', 'providers', 'custom_providers', 'fallback_providers', 'fallback_model', 'model_aliases')
@@ -113,6 +113,10 @@ _TURN_PROFILE: ContextVar = ContextVar('follow_profile_read', default=None)  # (
 # ``oneshot`` (finite ``chat -q`` / ``-z`` runs) run as the CLI but keep their own stored label, so human
 # pickers hide them (INTERNAL_LISTING_SOURCES).
 SURFACES = {'cli': 'cli', 'tui': 'tui', 'gui': 'desktop', 'acp': 'acp', 'tool': 'cli', 'oneshot': 'cli'}
+# Other names wire clients send on ``session.create`` for the ``gui`` surface: ``desktop`` is its platform
+# name (SURFACE_GROUPS) and ``webui`` the dashboard chat's label that shipped mobile clients send (#143653).
+# Both are created as ``gui``, so they grant nothing ``gui`` does not; any other label is still refused.
+CREATE_SOURCE_ALIASES = {'desktop': 'gui', 'webui': 'gui'}
 # ``tool`` and ``oneshot`` stay stored under their own labels so pickers can hide them.
 # Creation labels of the owner's own chats: the only LOCAL routes that carry OpenAI Daybreak (agent.daybreak),
 # the approved account's own access (no third-party or downstream use). Not ``tool`` (third-party
@@ -196,7 +200,6 @@ class LocalSessionPolicy:
     # An ACP session's edit approval (``session.mutate edit_policy``; main's ACP modes): ``ask`` (Default),
     # ``workspace_session`` (Accept Edits) or ``session`` (Don't Ask). Sensitive paths always ask.
     edit_approval_policy: str = 'ask'
-    evaluation_isolation: bool = False
 
     def client_env(self):
         return None if self.client_env_json is None else json.loads(self.client_env_json)
@@ -469,25 +472,12 @@ def present_sections(config):
 
 
 def build_policy(params, config, *, private_secrets=None, profile_terminal=True, workspace_posture=False,
-                 client_local=False):
+                 client_local=False, inferred_provider=None):
     from agent.runtime_cwd import resolve_agent_cwd
     from terminal_backends.terminal_scope import build_profile_terminal_scope, default_terminal_scope
     from hermes_constants import get_hermes_home
 
     source = params.get('source', 'cli')
-    evaluation = 'evaluation_isolation' in params
-    if evaluation:
-        if (type(params['evaluation_isolation']) is not int or params['evaluation_isolation'] != 1
-                or source != 'oneshot' or any(params.get(k) for k in (
-                    'safe_mode', 'ignore_user_config', 'ignore_rules', 'editor', 'skills',
-                    'checkpoints', 'accept_hooks', 'follow_profile_config'))
-                or (config.get('gateway') or {}).get('managed_workers') is True):
-            raise AuthorityRefusal('evaluation_policy_locked')
-        from agent.evaluation_policy import require_provider, EvaluationIsolationError
-        try:
-            require_provider(get_hermes_home(), config)
-        except (OSError, EvaluationIsolationError) as exc:
-            raise AuthorityRefusal('evaluation_isolation_unproven') from exc
     if source == 'a2a':
         from gateway.session_a2a import build_forward_policy
         return build_forward_policy(params, config, private_secrets=private_secrets)
@@ -537,7 +527,9 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
         # launch route folds in: it holds while the profile still targets this, and a later profile edit
         # supersedes it. Without it the first turn's followed route replaces the pick.
         config.setdefault('model', {})['selection_profile'] = list(profile_target(config))
-    _apply_launch_overrides(params, config)
+    # Freeze an inferred provider only in the route. Exact retries compare the original request,
+    # even when the catalog has since warmed, changed, or lost the match entirely.
+    _apply_launch_overrides(dict(params, provider=inferred_provider) if inferred_provider else params, config)
     # The posture is opt-in (``session.create`` only) and needs a folder the client named: the daemon's own
     # directory (the fallback above) is no workspace, and ``tool`` is a third-party integration. An explicit
     # pick wins anyway; skipping it here also spares the probe.
@@ -570,7 +562,7 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
                               safe_mode=safe_mode, ignore_user_config=ignore_user_config,
                               coding_posture=coding_posture, client_env_json=client_env,
                               client_env_remote=client_env is not None and not client_local,
-                              client_env_rules_json=rules, evaluation_isolation=evaluation)
+                              client_env_rules_json=rules)
 
 
 def terminal_uses_host_cwd(terminal):
@@ -701,16 +693,10 @@ def _apply_launch_overrides(params, config):
                     _refuse('base_url', 'must be an http(s) URL without credentials, query or fragment')
             config.setdefault('model', {})[key] = value
     bad_flag = next((flag for flag in ('ignore_rules', 'yolo', 'checkpoints', 'accept_hooks', 'pass_session_id',
-                                      'follow_profile_config', 'cwd_explicit', 'verbose', 'fresh_only',
-                                      'exclude_parent_authority')
+                                      'follow_profile_config', 'cwd_explicit', 'verbose')
                      if flag in params and type(params[flag]) is not bool), None)
     if bad_flag:
         _refuse(bad_flag, 'must be a boolean')
-    if params.get('exclude_parent_authority') and not (
-            params.get('source') == 'oneshot' and params.get('fresh_only') is True
-            and params.get('ignore_user_config') is True and params.get('ignore_rules') is True
-            and not any(params.get(k) for k in ('editor', 'follow_profile_config', 'accept_hooks', 'skills'))):
-        raise AuthorityRefusal('authority_exclusion_unproven')
     if 'service_tier' in params:
         # An explicit speed pick (Desktop Fast / Ultrafast / Normal): normal pins normal over a
         # profile tier; an unknown word is refused, never read as normal.
@@ -744,6 +730,13 @@ def _apply_launch_overrides(params, config):
     if 'reasoning' in params:
         if not isinstance(params['reasoning'], str) or parse_reasoning_effort(params['reasoning']) is None:
             _refuse('reasoning', f"not a known effort level: {params['reasoning']!r}")
+        from hermes_cli.reasoning_persistent import persistent_rejection
+        block = config.get('model') if isinstance(config.get('model'), dict) else {}
+        refusal = persistent_rejection(params['reasoning'], block.get('provider'),
+                                       params.get('model') or block.get('default') or block.get('model'),
+                                       block.get('base_url'), block.get('api_mode'))
+        if refusal is not None:  # the launch's resolved route, not just the vocabulary
+            _refuse('reasoning', refusal)
         pin_reasoning_effort(config, params['reasoning'])
 
 
@@ -1033,20 +1026,49 @@ def rebind_launch_key(authority, session, api_key):
     keys[_key_slot(ref)] = api_key
 
 
+@contextmanager
+def protect_branch_secrets(authority, session_id):
+    """Pin the slots a branch can inherit while its commit runs off the loop.
+
+    Prune can remove the parent (including its adapter policy) before the child is published.
+    Keep the references, not just the parent id: a later prune can remove their original owner.
+    """
+    from gateway.config import Platform
+    from gateway.session_local_recovery import local_adapter_map
+    adapter = local_adapter_map(authority).get(Platform.LOCAL)
+    policy = getattr(adapter, 'policies', {}).get(session_id)
+    if policy is None:
+        yield
+        return
+    pending = authority._pending_branch_policies
+    token = object()
+    pending[token] = policy
+    committed = False
+    try:
+        yield
+        committed = True
+    finally:
+        del pending[token]
+        # If prune won the transaction there is no child to publish. Finish the parent's cleanup.
+        if not committed and session_id not in authority.sessions and session_id not in authority.retired_local:
+            release_launch_secrets(authority, [session_id])
+
+
 def _secret_refs(authority, retired):
     """The launch-key slots and config-secret references the LOCAL policies outside *retired* name: the
     live sessions', and those of closed conversations ``session_retirement`` let go, which keep their
-    frozen policy on the local adapter and resume on it (a branch on its parent's slots)."""
+    frozen policy on the local adapter, plus branches committing on their parents' slots."""
     from gateway.config import Platform
     sources = [live.source for sid, live in authority.sessions.items() if sid not in retired]
     chats = {source.chat_id for source in sources if source is not None and source.platform == Platform.LOCAL}
     chats.update(sid for sid in getattr(authority, 'retired_local', ()) if sid not in retired)
-    if not chats:
-        return set()  # only a restored or retired LOCAL session has a policy in the adapter map
+    pending = getattr(authority, '_pending_branch_policies', {})
+    if not chats and not pending:
+        return set()
     from gateway.session_local_recovery import local_adapter_map
     policies = getattr(local_adapter_map(authority).get(Platform.LOCAL), 'policies', None) or {}
     refs = set()
-    for policy in filter(None, map(policies.get, chats)):
+    for policy in filter(None, (*map(policies.get, chats), *pending.values())):
         refs.update(ref for ref in (policy.credential_ref and _key_slot(policy.credential_ref),
                                     policy.config_secret_ref) if ref)
     return refs
@@ -1057,10 +1079,9 @@ def release_launch_secrets(authority, session_ids):
 
     They live only in this authority's memory for the session's lifetime; a deleted session can
     never run again, so keeping them would hold its credentials until the process exits. A branch's
-    policy names its parent's slots, so a slot named after a retired session stays while a policy the
-    local adapter holds references it, and then until restart, which revokes every launch secret anyway. Only
-    slots named after *session_ids* are released, so the set never exceeds release by name: no later
-    sweep, and a binding not yet published always sits under its own live session's name. Call
+    policy names its parent's slots. If a live, closed or committing branch still references a
+    retired session's slot, keep it until restart. Only slots named after *session_ids* are released:
+    no later sweep of unrelated bindings that may not yet be published. Call
     before the retired sessions leave ``authority.sessions``."""
     import hashlib
     from gateway.session_policy_credentials import PREFIX
@@ -1211,8 +1232,6 @@ def restore_policy(data):
         if not isinstance(policy.toolsets, (list, tuple)) or any(
                 not isinstance(name, str) for name in policy.toolsets):
             raise _policy_refused('toolsets', 'the stored toolsets are not a list of names')
-        if type(policy.evaluation_isolation) is not bool:
-            raise _policy_refused('evaluation_isolation', 'the stored flag is not a boolean')
         if type(policy.safe_mode) is not bool or type(policy.ignore_user_config) is not bool:
             raise _policy_refused('safe_mode' if type(policy.safe_mode) is not bool
                                   else 'ignore_user_config', 'the stored flag is not a boolean')

@@ -11,7 +11,6 @@ import types
 
 import pytest
 
-import cli  # module-level: its first import probes the checkout (home_io_guard)
 from agent import background_review as br
 from agent import oneshot_footprint as of
 from gateway.session_finite import finite_turn_scope
@@ -36,10 +35,10 @@ def test_finite_turn_without_learning_keeps_reviews_off(monkeypatch, tool_policy
 
 
 def test_finite_turn_with_learning_reviews_with_the_profile_settings(monkeypatch, tool_policy):
-    _cfg(monkeypatch, oneshot_learning=True, carry_owed_reviews=True, linger_timeout_s=600)
+    _cfg(monkeypatch, oneshot_learning=True, focus="x")
     with finite_turn_scope(True):
         enabled, task = br.load_background_review_settings()
-        assert enabled is True and task["carry_owed_reviews"] is True
+        assert enabled is True and task["focus"] == "x"
         assert of.is_single_query_session() is True
         assert of.oneshot_learning() is True
 
@@ -70,18 +69,3 @@ def test_memory_review_due_on_a_substantive_finite_turn(monkeypatch, tool_policy
         assert br.oneshot_memory_review_due(agent, 12) is True
         assert br.oneshot_memory_review_due(agent, 3) is False
 
-
-def test_cli_linger_leaves_a_gateway_turn_to_the_gateway(monkeypatch):
-    from hermes_cli.gateway_agent import GatewayAgent
-    calls = []
-    monkeypatch.setattr(cli, "_active_agent_ref", object.__new__(GatewayAgent))
-    monkeypatch.setattr("agent.oneshot_footprint.is_single_query_session", lambda: True)
-    monkeypatch.setattr(br, "drain_background_review", lambda *a, **k: calls.append("drain") or True)
-    monkeypatch.setattr(br, "drain_owed_review", lambda *a, **k: calls.append("owed") or True)
-    cli._linger_for_background_review()
-    assert calls == []
-    # An in-process agent still lingers.
-    monkeypatch.setattr(cli, "_active_agent_ref", types.SimpleNamespace(session_id="s1"))
-    monkeypatch.setattr(br, "drain_timeout_s", lambda: 10)
-    cli._linger_for_background_review()
-    assert calls == ["drain", "owed"]

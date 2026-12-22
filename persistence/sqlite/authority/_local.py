@@ -17,7 +17,7 @@ from persistence.core.errors import AuthorityRefusal
 from persistence.core.identity import SessionId
 from persistence.sqlite._schema_ddl import LOCAL_POLICY_GLOB_LITERAL, local_policy_target_expr
 from session_rules.legacy_local import not_client_labels
-from session_rules.local_create import same_create_retry
+from session_rules.local_create import refused_retry_detail, same_create_retry
 
 from ..gateway._local_lineage import hand_off_conversations, moved_receipts
 from ._runtime import _epoch, _json
@@ -40,31 +40,21 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
     def write(conn):
         _epoch(conn, epoch)
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
-        fresh = json.loads(receipt['policy']['request_json']).get('fresh_only') is True
         if old is not None:
-            if fresh:
-                raise AuthorityRefusal('admission_conflict')
             try:
                 saved = json.loads(old[0])
                 same = all(saved[k] == receipt[k] for k in (
                     'profile_id', 'principal_id', 'request_id', 'session_id', 'route'))
-                same = same and same_create_retry(saved['policy'], receipt['policy']['request_json'], request)
+                detail = None
+                if same and not same_create_retry(saved['policy'], receipt['policy']['request_json'], request):
+                    detail = refused_retry_detail(saved['policy'], receipt['policy']['request_json'], request)
             except (ValueError, TypeError, KeyError) as exc:
                 raise AuthorityRefusal('storage_unavailable') from exc
             if not same:
                 raise AuthorityRefusal('invalid_params')
+            if detail:
+                raise AuthorityRefusal('invalid_params', field='request_id', detail=detail)
             return saved, False
-        title = receipt.get('fresh_title')
-        if fresh:
-            from persistence.sqlite._state.common import escape_like
-            from persistence.sqlite.conversation._store.titles import sanitize_title
-            if not isinstance(title, str) or sanitize_title(title) != title:
-                raise AuthorityRefusal('invalid_params')
-            # Refuse all matching rows, including hidden/foreign/empty/archived rows. Never
-            # borrow the ordinary title setter's ghost reclamation or disclose a row identity.
-            if conn.execute("SELECT 1 FROM sessions WHERE id=? OR title=? OR title LIKE ? ESCAPE '\\' LIMIT 1",
-                            (title, title, escape_like(title) + ' #%')).fetchone():
-                raise AuthorityRefusal('admission_conflict')
         from ..conversation._store.retirement import RETIRED_PREFIX
         if conn.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + sid,)).fetchone():
             # Deleted: its receipt was retired with the transcript; a create/cron retry must not
@@ -81,7 +71,6 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         policy, entry = receipt['policy'], receipt['entry']
         from datetime import datetime
         started = datetime.fromisoformat(entry['created_at']).timestamp()
-        _enroll_creation_policy(receipt)
         # Auxiliary usage inserts created_source='unknown' when it creates the row
         # (record_auxiliary_usage carries no surface). The creator upsert repairs
         # 'unknown', but this DO NOTHING insert does not, so the surface is stamped here.
@@ -96,10 +85,6 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
             (sid, policy['source'], created, receipt['principal_id'], route,
              entry['origin']['chat_id'], policy['model'], _row_cwd(policy), _own_profile_name(holder),
              _json(entry['origin']), started, _row_project_id(policy)))
-        if fresh:
-            from persistence.sqlite._state.common import TITLE_SOURCE_USER
-            conn.execute('UPDATE sessions SET title=?, title_source=? WHERE id=?',
-                         (title, TITLE_SOURCE_USER, sid))
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
@@ -142,21 +127,6 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
                  if source in lanes}
         return hand_off_conversations(conn, moved)
     return holder._execute_write(write)
-
-
-def _enroll_creation_policy(receipt):
-    """Run under the creation writer lock, after conflicts and before publication.
-
-    The marker and SQLite are not one transaction: failed enrollment/storage or a
-    dead creator may leave a marker without a receipt. Only evaluation can recover
-    that identity; never remove the marker to make production appear writable.
-    """
-    from agent.evaluation_policy import enroll, require_unenrolled, EvaluationIsolationError
-    try:
-        check = enroll if receipt['policy'].get('evaluation_isolation') is True else require_unenrolled
-        check(receipt['profile_id'], receipt['session_id'])
-    except (OSError, EvaluationIsolationError) as exc:
-        raise AuthorityRefusal('evaluation_isolation_unproven') from exc
 
 
 def local_receipt(holder, session_id):
@@ -441,6 +411,23 @@ def local_session_ids(holder):
     with holder._read_ctx() as conn:
         return [row[0][len(POLICY_PREFIX):] for row in conn.execute(
             'SELECT key FROM state_meta WHERE key LIKE ?', (POLICY_PREFIX + '%',))]
+
+
+def acp_candidate_ids(holder):
+    """Ids that can hold an ACP policy receipt, read from the indexed ``sessions`` table.
+
+    A receipt with ``policy.source='acp'`` creates its row as ``source='acp'``, and a peer refresh
+    relabels it ``source='local'`` with ``created_source='acp'`` (``session_policy.STORED_AS_LOCAL``).
+    A row stored before ``created_source`` was written (``source='local'``, NULL ``created_source``) says
+    nothing either way, so an OPEN one that holds a receipt is a candidate too: its receipt decides, and
+    closed legacy history is never read.
+    A candidate is only a lookup key: the caller still judges the receipt's own policy."""
+    from ..conversation._store.local import POLICY_PREFIX
+    with holder._read_ctx() as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT id FROM sessions WHERE source='acp' OR (source='local' AND (created_source='acp' OR ("
+            "created_source IS NULL AND ended_at IS NULL"
+            " AND EXISTS (SELECT 1 FROM state_meta WHERE key = ? || sessions.id))))", (POLICY_PREFIX,))]
 
 
 def local_lineages(holder):

@@ -42,8 +42,6 @@ def _new_receipt(binding: NewSessionBinding) -> dict:
         receipt["legacy_session_id"] = binding.legacy_session_id
     if binding.lineage is not None:
         receipt["lineage"] = list(binding.lineage)
-    if binding.fresh_title is not None:
-        receipt["fresh_title"] = binding.fresh_title
     return receipt
 
 
@@ -102,6 +100,10 @@ class SQLiteSessionBindingRepository:
     def local_session_ids(self) -> list[SessionId]:
         with refused():
             return [SessionId(sid) for sid in _local.local_session_ids(self._store.holder())]
+
+    def acp_session_ids(self) -> list[SessionId]:
+        with refused():
+            return [SessionId(sid) for sid in _local.acp_candidate_ids(self._store.holder())]
 
     def list_lineages(self) -> list[LocalLineage]:
         with refused():

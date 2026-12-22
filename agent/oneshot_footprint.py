@@ -23,7 +23,7 @@ sessions are hidden from every picker, so the title is never shown, and the call
 
 An install whose one-shot runs ARE a longer-lived identity (an orchestrator that resumes the same session
 once per wake) opts back into learning with ``auxiliary.background_review.oneshot_learning``: skill_manage
-stays, the post-turn review may fire, and the CLI waits a bounded time for it at exit.
+stays and the post-turn review runs in the gateway, which outlives the client.
 """
 from __future__ import annotations
 

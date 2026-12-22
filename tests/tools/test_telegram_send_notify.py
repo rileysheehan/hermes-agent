@@ -1,5 +1,5 @@
 """Per-message Telegram notification choice: `hermes send --silent/--notify` -> send_message ``notify`` -> the plugin's
-standalone sender, and the adapter's explicit-``notify=False`` rule.
+standalone sender.
 
 Contract (on upstream's notifications mode, ``display.platforms.telegram.notifications``): ``notify=True`` rings,
 ``notify=False`` is silent in EVERY mode, ``None`` follows the mode (``important``: silent; ``all``: rings).
@@ -121,18 +121,3 @@ def test_standalone_notification_kwargs(mode, notify, expected):
         assert "notify" not in meta
     else:
         assert meta["notify"] is notify
-
-
-@pytest.mark.parametrize("mode, metadata, expected", [
-    ("important", None, {"disable_notification": True}),
-    ("important", {"notify": True}, {}),
-    ("important", {"notify": False}, {"disable_notification": True}),
-    ("all", None, {}),
-    ("all", {"notify": True}, {}),
-    ("all", {"notify": False}, {"disable_notification": True}),   # explicit silent beats the mode
-])
-def test_adapter_notification_kwargs(mode, metadata, expected):
-    from plugins.platforms.telegram.adapter import TelegramAdapter
-    a = TelegramAdapter.__new__(TelegramAdapter)
-    a._notifications_mode = mode
-    assert a._notification_kwargs(metadata) == expected

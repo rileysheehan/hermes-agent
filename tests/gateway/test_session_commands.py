@@ -127,10 +127,13 @@ def test_ordinary_daemon_slash_skill_uses_durable_fifo(tmp_path):
         with daemon(root, home, env, barrier=False) as (proc, desc):
             asyncio.run(probe(desc))
             texts = [next(m['content'] for m in reversed(r['messages']) if m['role'] == 'user') for r in peer.requests]
-            assert len(texts) == 4 and texts[1] == 'BLOCK_STARTED', texts
-            assert 'TASK_ONE' in texts[2] and 'TASK_TWO' in texts[3], texts
+            # These are resolved skill prompts, not commands at dequeue. Both
+            # submissions survive the retry and reach the same turn in FIFO order.
+            assert len(texts) == 3 and texts[1] == 'BLOCK_STARTED', texts
+            assert texts[2].count('TASK_ONE') == texts[2].count('TASK_TWO') == 1, texts
+            assert texts[2].index('TASK_ONE') < texts[2].index('TASK_TWO'), texts
             systems = [[m for m in r['messages'] if m['role'] == 'system'] for r in peer.requests]
-            assert systems[1] == systems[2] == systems[3], 'slash invalidated cached system prefix'
+            assert systems[1] == systems[2], 'slash invalidated cached system prefix'
             proc.send_signal(signal.SIGINT)
             assert proc.wait(timeout=20) == 0
             print(json.dumps({'pid': proc.pid, 'exit': proc.returncode, 'descriptor': desc,
@@ -172,10 +175,3 @@ async def test_command_authority_precedes_resolution_and_mutation(tmp_path, monk
                 'params': {'session_id': 'local-test', **payload}})
             assert result.get('error', {}).get('message') == reason, result
         await connection.close()
-
-
-@pytest.fixture(autouse=True)
-def _no_evaluation_receipt_guard(monkeypatch):
-    """These fixtures build LOCAL sessions without the durable policy receipt every real one has; the carried
-    evaluation-isolation guard (gateway/session_evaluation.py) would refuse them before the behaviour under test."""
-    monkeypatch.setattr("gateway.session_evaluation.locked", lambda authority, ref: False)

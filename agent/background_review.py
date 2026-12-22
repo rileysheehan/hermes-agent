@@ -72,11 +72,9 @@ class _BackgroundReviewRun:
         self._lock = threading.Lock()
         self._review_agent = None
         self._request_finished = self._cancel_dispatched = False
-        # carry_owed_reviews: the owed-review marker this run settles when its fork finishes.
-        self.owed_session: Optional[str] = None
-        self.owed_token: Optional[str] = None
-        # Cancelled by a new live turn of the same agent (not a teardown): an owed attempt is returned.
-        self.superseded = False
+        # The fork's model loop ran to completion: its snapshot was fully examined, so a cancel
+        # that lands afterwards (a live turn during teardown) leaves nothing to redo.
+        self.examined = False
 
     def begin_request(self, review_agent: Any) -> bool:
         """Atomically admit the first provider-capable review phase."""
@@ -86,10 +84,9 @@ class _BackgroundReviewRun:
             self._review_agent = review_agent
             return True
 
-    def cancel(self, *, superseded: bool = False) -> Any:
+    def cancel(self) -> Any:
         """Fence startup and return the running fork, if one was admitted."""
         with self._lock:
-            self.superseded = self.superseded or superseded
             self.cancel_requested.set()
             if self._review_agent is None or self._cancel_dispatched:
                 return None
@@ -203,7 +200,6 @@ def cancel_background_review_for_live_turn(
     *,
     message: str = "superseded by a new live turn",
     tool_reason: str = "background review superseded",
-    superseded: bool = False,
 ) -> None:
     """Cancel the current review and await its request-phase acknowledgement. Foreground priority:
     past the bounded deadline, warn and let the live turn proceed — self-improvement work must
@@ -224,9 +220,6 @@ def cancel_background_review_for_live_turn(
     Inside :func:`turn_waits_for_background_work` (a plugin-injected turn) the running work is
     first given its bounded wait (:func:`_await_background_work`); whatever is still running after
     it is cancelled here as for any turn.
-
-    ``superseded`` (``carry_owed_reviews``): the caller is the agent's next live turn, not a teardown, so
-    an owed review this cancels gives its attempt back (:func:`_return_superseded_owed_attempt`).
     """
     from agent.plugin_session_fork import interrupt_plugin_forks
 
@@ -238,7 +231,7 @@ def cancel_background_review_for_live_turn(
     with _optional_lock(agent, "_background_review_lock"):
         run = getattr(agent, "_background_review_run", None)
         legacy_agent = getattr(agent, "_background_review_agent", None)
-    review_agent = legacy_agent if run is None else run.cancel(superseded=superseded)
+    review_agent = legacy_agent if run is None else run.cancel()
     # Attribute the review fork's usage to the PARENT session. Snapshot BEFORE unregister/close so counters
     # survive teardown. Placed in this finally so a fork that consumed tokens and THEN raised is still
     # attributed (issue #87250). Best-effort: the recorder never raises into the review thread.
@@ -251,12 +244,6 @@ def cancel_background_review_for_live_turn(
                 "%s did not acknowledge cancellation within %.1fs; proceeding (%s)",
                 label, _BACKGROUND_REVIEW_CANCEL_TIMEOUT_SECONDS, message,
             )
-            if superseded and pending is run:
-                # The live turn proceeds and its own finalize_turn marks again, so give this session's attempt
-                # back now rather than when the slow fork exits; the fork's exit tries too, and the marker's
-                # counted-token ledger lets exactly one of them return it. Another session's claim stays held until
-                # its fork exits (releasing it now would let a second review of that session start beside this one).
-                _return_superseded_owed_attempt(agent, run, own_session_only=True)
 
 
 # Aux-model routing: by default ("auto") the fork runs on the MAIN model and replays the full
@@ -349,191 +336,8 @@ def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
         )
         return True, {}
 
-# Bounded linger for the post-turn review at one-shot process exit. The review needs a
-# prefill of the whole conversation plus a few tool turns; 4 minutes covers that on a local
-# box while staying far short of an interactive user's patience (which is why the linger is
-# one-shot only). See _linger_for_background_review in cli.py.
-_DRAIN_DEFAULT_S = 240.0
 
-
-def drain_timeout_s() -> float:
-    """``auxiliary.background_review.linger_timeout_s`` (default 240; ``0`` disables the linger)."""
-    try:
-        _enabled, task_cfg = load_background_review_settings()
-        return max(0.0, float((task_cfg or {}).get("linger_timeout_s", _DRAIN_DEFAULT_S)))
-    except Exception:
-        return _DRAIN_DEFAULT_S
-
-
-def drain_background_review(agent: Any, *, timeout: Optional[float] = None) -> bool:
-    """Bounded linger for the in-flight post-turn memory/skill review at process exit.
-
-    The review forks on a daemon thread. A one-shot CLI (``-q``/``-Q``, a kanban worker)
-    exits as soon as the turn is delivered, which truncates the fork before it writes
-    anything: the memories and skills it were consolidating are lost with no trace beyond a
-    truncated log. Mirrors ``process_registry.wait_for_pending_completions`` for the review
-    thread. Returns True when a review was in flight and finished inside the budget.
-    """
-    if agent is None:
-        return False
-    # A deferred review is memory-only, and there is no future idle window in a dying process.
-    with suppress(Exception):
-        from agent.review_idle_queue import QUEUE
-
-        QUEUE.dispatch_now(agent)
-    run = getattr(agent, "_background_review_run", None)
-    done = getattr(run, "request_done", None)
-    if done is None:
-        return False
-    budget = drain_timeout_s() if timeout is None else float(timeout)
-    if budget <= 0:
-        return False
-    finished = done.wait(budget)
-    if not finished:
-        logger.warning(
-            "Background review still running %.0fs after exit began — abandoning it; "
-            "raise auxiliary.background_review.linger_timeout_s to let it finish", budget)
-    return bool(finished)
-
-
-# An owed review taken over at exit needs a prefill plus a few tool turns; below this much of the linger
-# budget left, starting one would only be abandoned half-way (and paid for).
-_OWED_MIN_BUDGET_S = 60.0
-
-
-def _owed_transcript(agent: Any, db: Any, session: str) -> list:
-    """The owed session's active conversation, role alternation repaired: read through the agent's storage interface
-    handle (``agent_interface``) when it writes its own store, else through ``db``, a store that still answers
-    ``get_messages_as_conversation`` (a managed worker's or the classic CLI's client of the file's owner)."""
-    from agent.agent_init_session import agent_interface
-
-    store = agent_interface(agent)
-    if store is not None:
-        from persistence.conversation.messages import ConversationRequest
-        return [message.as_openai_message() for message in store.messages.read_conversation(
-            session, ConversationRequest(repair_alternation=True))]
-    return list(db.get_messages_as_conversation(session, repair_alternation=True) or [])
-
-
-def drain_owed_review(agent: Any, *, budget: float) -> bool:
-    """``carry_owed_reviews``: at one-shot exit, review ONE other session of this profile whose review
-    was owed and whose process is gone (killed, cancelled, or never resumed), from its transcript in
-    ``state.db``, inside what is left of the exit-linger budget. Returns True when it finished."""
-    from agent.evaluation_policy import active
-    if active(agent):
-        return False
-    if agent is None or budget < _OWED_MIN_BUDGET_S:
-        return False
-    from agent import owed_review
-
-    enabled, task_cfg = load_background_review_settings()
-    if not enabled or not owed_review.applies(agent, task_cfg):
-        return False
-    db = getattr(agent, "_session_db", None)
-    if db is None:
-        return False
-    marker = owed_review.claim_orphan(exclude=getattr(agent, "session_id", None))
-    if not marker:
-        return False
-    session, token = marker.get("session_id"), marker.get("token")
-    tools = getattr(agent, "valid_tool_names", set()) or set()
-    review_memory = bool(marker.get("memory")) and "memory" in tools and bool(getattr(agent, "_memory_store", None))
-    review_skills = bool(marker.get("skills")) and "skill_manage" in tools
-    try:
-        messages = [m for m in _owed_transcript(agent, db, str(session)) if m.get("role") != "session_meta"]
-    except Exception:
-        logger.warning("Owed review for session %s: transcript unreadable; left owed", session, exc_info=True)
-        owed_review.release(session, token)
-        return False
-    if not messages:
-        # The session was pruned or never persisted: there is nothing left to review.
-        logger.info("Owed review for session %s: no transcript left; settling it", session)
-        owed_review.settle(session, token)
-        return False
-    if not (review_memory or review_skills):
-        owed_review.release(session, token)
-        return False
-    from agent.turn_finalizer import _clone_background_review_messages
-
-    agent._spawn_background_review_now(
-        messages_snapshot=_clone_background_review_messages(messages), review_memory=review_memory,
-        review_skills=review_skills, task_cfg=task_cfg, owed_session=session, owed_token=token)
-    run = getattr(agent, "_background_review_run", None)
-    done = getattr(run, "request_done", None)
-    if done is None or getattr(run, "owed_token", None) != token:
-        # Not admitted (a review is still in flight): hand the claim back for the next run.
-        owed_review.release(session, token)
-        return False
-    logger.info("One-shot exit: reviewing owed session %s (memory=%s skills=%s)", session, review_memory, review_skills)
-    finished = done.wait(budget)
-    if not finished:
-        logger.warning("Owed review of session %s still running after %.0fs; left owed", session, budget)
-    return bool(finished)
-
-
-def schedule_owed_review_drain(agent: Any, *, interrupted: bool = False) -> bool:
-    """``carry_owed_reviews`` on a finite gateway turn (``chat -q`` / ``-z`` run in the gateway).
-
-    The one-shot exit linger (``cli._linger_for_background_review``) pays another session's owed review
-    in the process that ran the turn. Once the turn runs in the gateway, that process is only a viewer
-    and the linger leaves the turn to the gateway, so nothing paid a debt whose session is never resumed
-    (a finished board run, a killed one). Here the gateway, which outlives the viewer, does what the
-    linger did: after THIS turn's own review has finished, pay ONE owed review of another session of the
-    profile (:func:`drain_owed_review`: oldest first, writer gone or stale, same budget and claim rules),
-    on a daemon thread so the turn's delivery is never held. Returns True when the drain thread was
-    started. Never raises.
-
-    An interrupted turn drains too (``interrupted`` only labels the log line). Paperclip cancels a board
-    run the moment it reassigns its own issue (``issue_reassigned``), so a run that hands its work on
-    always ends interrupted: its own review is left owed, and if it also paid nothing, a profile whose
-    runs end in a hand-off (an auditor that reassigns every finding) owed more each run than its rare
-    finished turns could pay (MER-1293: 9 debts, the oldest past 24 h, all with 0 attempts). The
-    turn's own debt is not taken here: its writer, this gateway, is alive (``ORPHAN_AFTER_S``).
-    """
-    from agent.evaluation_policy import active
-    if active(agent):
-        return False
-    try:
-        if agent is None:
-            return False
-        from gateway.session_finite import finite_turn_required
-
-        if finite_turn_required() is not True:
-            return False  # a standalone one-shot drains at exit (cli.py); a live session pays its own debt
-        from agent import owed_review
-
-        enabled, task_cfg = load_background_review_settings()
-        if not enabled or not owed_review.applies(agent, task_cfg):
-            return False
-        from tools.context import propagate_context_to_thread
-
-        def _drain() -> None:
-            try:
-                started = time.monotonic()
-                budget = drain_timeout_s()
-                run = getattr(agent, "_background_review_run", None)
-                done = getattr(run, "request_done", None)
-                if done is not None and not done.wait(budget):
-                    return  # this turn's own review is still running; a later turn tries again
-                if drain_owed_review(agent, budget=budget - (time.monotonic() - started)):
-                    logger.info("Finite gateway turn: owed review completed (session=%s%s)",
-                                getattr(agent, "session_id", None) or "<unknown>",
-                                ", after an interrupted turn" if interrupted else "")
-            except Exception:  # best-effort, off the turn's path
-                logger.warning("Owed review drain after a finite gateway turn failed", exc_info=True)
-
-        # The thread keeps the turn's ContextVars: the profile home (markers, memory, skills) and the
-        # finite-turn scope that load_background_review_settings reads. propagate_context_to_thread also
-        # carries the turn's approval callbacks, which the nested review spawn captures in turn.
-        # health: allow HX012 -- propagate_context_to_thread is the context-carrying wrapper here
-        threading.Thread(target=propagate_context_to_thread(_drain), daemon=True, name="owed-review-drain").start()
-        return True
-    except Exception:  # never breaks the turn
-        logger.debug("Could not schedule an owed review drain", exc_info=True)
-        return False
-
-
-def oneshot_learning_enabled(task_cfg: Optional[dict[str, Any]] = None) -> bool:
+def oneshot_learning_enabled(task_cfg: Optional[Dict[str, Any]] = None) -> bool:
     """``auxiliary.background_review.oneshot_learning`` (default off).
 
     For installs whose one-shot runs are turns of a longer-lived identity (an orchestrator that
@@ -544,7 +348,7 @@ def oneshot_learning_enabled(task_cfg: Optional[dict[str, Any]] = None) -> bool:
         from utils import is_truthy_value
 
         return is_truthy_value(_background_review_task_config(task_cfg).get("oneshot_learning"), default=False)
-    except Exception:
+    except Exception:  # noqa: BLE001 — a bad knob keeps the default
         return False
 
 
@@ -564,7 +368,7 @@ def turn_tool_call_count(messages: Any) -> int:
 
 
 def oneshot_memory_review_due(agent: Any, turn_tool_calls: int,
-                              task_cfg: Optional[dict[str, Any]] = None) -> bool:
+                              task_cfg: Optional[Dict[str, Any]] = None) -> bool:
     """True when a one-shot turn should get a memory review although the turn-count nudge did not fire.
 
     Needs ``oneshot_learning`` on, automatic reviews enabled, a single-query session, and a
@@ -585,7 +389,7 @@ def oneshot_memory_review_due(agent: Any, turn_tool_calls: int,
     return int(turn_tool_calls or 0) >= max(1, min_calls)
 
 
-def automatic_review_focus(task_cfg: Optional[dict[str, Any]] = None) -> str:
+def automatic_review_focus(task_cfg: Optional[Dict[str, Any]] = None) -> str:
     """``auxiliary.background_review.focus``: standing instructions appended to AUTOMATIC reviews
     (``/refine <text>`` supplies its own focus and wins). Empty when unset."""
     focus = _background_review_task_config(task_cfg).get("focus")
@@ -1510,7 +1314,7 @@ def _review_tool_whitelist(
     # self-improvement loop — the model never loaded SKILL.md the way the read-before-write guard requires,
     # so almost no patch landed. This is a DISPATCH-side change only: the advertised ``tools[]`` stays
     # byte-identical to the parent's, so prompt-cache parity is untouched. read_file registers the read with
-    # the read-before-write guard (tools/file_tools.py), so a read_file → skill_manage(patch) sequence now
+    # the read-before-write guard (tools/builtin/files/tool.py), so a read_file → skill_manage(patch) sequence now
     # succeeds. Write tools (write_file/patch/terminal) stay denied — autonomous maintenance must go through
     # skill_manage's validation, and the deny message below names that substitute so one denial redirects
     # the model instead of a storm.
@@ -1537,9 +1341,6 @@ class _ReviewForkState:
     review_messages: list[dict] = field(default_factory=list)
     review_usage: dict[str, Any] = field(default_factory=dict)
     store: Any = None  # the fork's own reference on the parent's store, for its usage write
-    # The fork's conversation returned without being interrupted, cancelled or failing: an owed-review
-    # marker (``carry_owed_reviews``) is settled only then.
-    finished: bool = False
 
 
 def _release_fork_clients(review_agent: Any) -> None:
@@ -1563,10 +1364,169 @@ def release_cache_parity_fork(
     return usage
 
 
+def _plugin_skips_skill_review(
+    agent: Any, review_agent: Any, routed: bool, review_memory: bool,
+) -> bool:
+    """``pre_background_review`` plugin hook, fired once per AUTOMATIC review after the fork is
+    built and before its first request. ``model``/``provider`` are the fork's resolved runtime
+    (after any aux-route fallback to the main model); the fork is built without a fallback chain,
+    so they are the only model it can call. No base_url/credentials are passed. A callback returning ``{"action": "skip_skills"}``
+    drops skill work: a skill-only review is skipped, a memory/combined review runs memory-only.
+    Fails open: a hook error never blocks the review."""
+    try:
+        from hermes_cli.plugins import invoke_hook
+        results = invoke_hook(
+            "pre_background_review",
+            model=getattr(review_agent, "model", None), provider=getattr(review_agent, "provider", None),
+            routed=routed, parent_model=getattr(agent, "model", None),
+            parent_provider=getattr(agent, "provider", None), review_memory=review_memory,
+            session_id=getattr(agent, "session_id", None), platform=getattr(agent, "platform", None),
+        )
+    except Exception:
+        logger.debug("pre_background_review hook failed; reviewing as configured", exc_info=True)
+        return False
+    return any(isinstance(r, dict) and r.get("action") == "skip_skills" for r in results or [])
+
+
+_NATIVE_MEDIA_KINDS = ("image", "audio", "video")
+
+
+class ReviewMediaUnsupported(ValueError):
+    """The review fork's model cannot take a ``/refine`` attachment natively. The fork has no
+    vision/transcription tools (its whitelist is skills/memory plus read-only file tools), so a
+    path note would reach an agent that cannot look at the file: the caller refuses instead."""
+
+
+def _media_kind_of(mime: str) -> Optional[str]:
+    return next((kind for kind in _NATIVE_MEDIA_KINDS if (mime or "").lower().startswith(f"{kind}/")), None)
+
+
+def _review_media_modes(provider: str, model: str, api_mode: str, requested_provider: str) -> dict[str, str]:
+    """``{kind: "native"|"text"}`` for a review fork on this route — the decision a turn on the same
+    route gets (``agent/image_routing.py``, ``agent/media_input.py``). Fails closed to ``text``."""
+    modes = dict.fromkeys(_NATIVE_MEDIA_KINDS, "text")
+    if api_mode == "codex_app_server":
+        return modes
+    try:
+        from agent.image_routing import decide_image_input_mode
+        from agent.media_input import decide_media_input_mode
+        from hermes_cli.config import load_config
+        cfg = load_config()
+        modes["image"] = decide_image_input_mode(provider, model, cfg, requested_provider=requested_provider)
+        for kind in ("audio", "video"):
+            modes[kind] = decide_media_input_mode(kind, provider, model, cfg, requested_provider=requested_provider,
+                                                  api_mode=api_mode)
+    except Exception:
+        logger.debug("review fork media routing decision failed; treating media as unsupported", exc_info=True)
+    return modes
+
+
+def check_review_media(agent: Any, media: list[tuple[str, str]], task_cfg: Optional[dict[str, Any]] = None) -> None:
+    """Raise :class:`ReviewMediaUnsupported` unless the review fork ``agent`` would spawn takes every
+    image/audio/video in ``media`` (``(path, mime)`` pairs) natively. Other files stay path notes the
+    fork reads with ``read_file``. Resolves the same runtime the fork does (a routed
+    ``auxiliary.background_review`` model is the one that must see the evidence)."""
+    kinds = sorted({k for _p, mime in media or [] if (k := _media_kind_of(mime))})
+    if not kinds:
+        return
+    rt = _resolve_review_runtime(agent, task_cfg)
+    requested = "" if rt.get("routed") else (getattr(agent, "requested_provider", "") or "")
+    modes = _review_media_modes(rt.get("provider") or "", rt.get("model") or "", rt.get("api_mode") or "", requested)
+    _refuse_missing(rt, kinds, modes)
+
+
+def _refuse_missing(rt: dict[str, Any], kinds: list[str], modes: dict[str, str]) -> None:
+    missing = [kind for kind in kinds if modes[kind] != "native"]
+    if missing:
+        raise ReviewMediaUnsupported(
+            f"the review model {rt.get('provider') or '?'}/{rt.get('model') or '?'} cannot take "
+            f"{', '.join(missing)} attachments, and the review fork has no tools to inspect them — "
+            "nothing was started; send the files in a normal turn or switch to a model that accepts them")
+
+
+class ReviewMediaUnavailable(ReviewMediaUnsupported):
+    """A ``/refine`` attachment could not be prepared (unreadable, too long, no ffmpeg...). The whole
+    review is refused rather than run on part of the evidence, so the client keeps every file."""
+
+
+_HINT_SENTINEL = "\x00review-media\x00"
+
+
+class PreparedReviewMedia(list):
+    """``/refine`` evidence already turned into native request parts: still the ``(path, mime)`` pairs
+    (a list), plus ``parts`` (the non-text parts) and ``hints`` (the text appended to the prompt). Built
+    once before the command is acknowledged; the fork sends exactly these parts, so no file is read
+    again after the client was told its attachments were used."""
+
+    def __init__(self, pairs, parts, hints):
+        super().__init__(pairs)
+        self.parts = list(parts)
+        self.hints = hints
+
+
+def _media_arg(media: Any) -> Any:
+    """A copy of ``media`` for a thread hand-off that keeps prepared parts (``list()`` would drop them)."""
+    if isinstance(media, PreparedReviewMedia):
+        return media
+    return list(media) if media else media
+
+
+def _prepare_media_parts(media: list[tuple[str, str]], modes: dict[str, str]) -> PreparedReviewMedia:
+    natives = {kind: [p for p, mime in media or [] if _media_kind_of(mime) == kind] for kind in _NATIVE_MEDIA_KINDS}
+    if not any(natives.values()):
+        return PreparedReviewMedia(media or [], [], "")
+    from agent.media_input import build_native_media_parts
+    parts, skipped = build_native_media_parts(
+        _HINT_SENTINEL, natives["image"], audio_paths=natives["audio"], video_paths=natives["video"],
+        video_audio=modes.get("audio") == "native")
+    if skipped:
+        names = "; ".join(f"{path} ({reason})" for path, reason in skipped)
+        raise ReviewMediaUnavailable(
+            f"an attachment could not be prepared for the review: {names} — nothing was started; "
+            "the files stay attached")
+    head = parts[0]["text"] if parts and parts[0].get("type") == "text" else _HINT_SENTINEL
+    hints = head[len(_HINT_SENTINEL):] if head.startswith(_HINT_SENTINEL) else f"\n\n{head}"
+    return PreparedReviewMedia(media, [part for part in parts[1:]], hints)
+
+
+def prepare_review_media(agent: Any, media: list[tuple[str, str]],
+                         task_cfg: Optional[dict[str, Any]] = None) -> PreparedReviewMedia:
+    """Check ``media`` against the review fork's route (:func:`check_review_media`) and build every
+    native part now. Raises :class:`ReviewMediaUnsupported` (route) or :class:`ReviewMediaUnavailable`
+    (any file skipped) before anything starts; callers acknowledge ``/refine`` only after this returns
+    and pass the result as the fork's ``media``."""
+    if isinstance(media, PreparedReviewMedia):
+        return media
+    kinds = sorted({k for _p, mime in media or [] if (k := _media_kind_of(mime))})
+    if not kinds:
+        return PreparedReviewMedia(media or [], [], "")
+    rt = _resolve_review_runtime(agent, task_cfg)
+    requested = "" if rt.get("routed") else (getattr(agent, "requested_provider", "") or "")
+    modes = _review_media_modes(rt.get("provider") or "", rt.get("model") or "", rt.get("api_mode") or "", requested)
+    _refuse_missing(rt, kinds, modes)
+    return _prepare_media_parts(list(media), modes)
+
+
+def _review_user_message(review_agent: Any, text: str, media: Optional[list[tuple[str, str]]]) -> Any:
+    """The fork's user message: ``text``, plus native parts for ``/refine`` evidence. ``media`` prepared
+    by :func:`prepare_review_media` is sent as built; raw pairs are prepared here on the fork's route
+    and a file that cannot be sent fails the review instead of running it on partial evidence."""
+    if not isinstance(media, PreparedReviewMedia):
+        if not media or not any(_media_kind_of(mime) for _p, mime in media):
+            return text
+        modes = _review_media_modes(getattr(review_agent, "provider", "") or "", getattr(review_agent, "model", "") or "",
+                                    getattr(review_agent, "api_mode", "") or "",
+                                    getattr(review_agent, "requested_provider", "") or "")
+        media = _prepare_media_parts(list(media), modes)
+    if not media.parts:
+        return text
+    return [{"type": "text", "text": f"{text}{media.hints}"}, *media.parts]
+
+
 def _run_review_fork(
     agent: Any, messages_snapshot: list[dict], prompt: str, task_cfg: Optional[dict[str, Any]],
     review_run: Optional[_BackgroundReviewRun], st: _ReviewForkState, review_memory: bool = False,
-    explicit: bool = False,
+    explicit: bool = False, media: Optional[list[tuple[str, str]]] = None,
 ) -> None:
     """Fork phase (inside thread-scoped silence): build the fork, run the prompt under the tool
     whitelist, snapshot its messages/usage, release its clients. Partial progress lands on ``st``
@@ -1576,22 +1536,41 @@ def _run_review_fork(
     st.review_agent, _rt, _routed = build_cache_parity_fork(
         agent, task_cfg, max_iterations=_REVIEW_MAX_ITERATIONS)
     st.review_agent._review_attended = explicit
+    skip_skills = not explicit and _plugin_skips_skill_review(agent, st.review_agent, _routed, review_memory)
+    if skip_skills and not review_memory:
+        # Skill-only automatic review vetoed: no provider request is ever made.
+        logger.info("Background skill review skipped by a pre_background_review plugin hook (model %s/%s)",
+                    getattr(st.review_agent, "provider", None), getattr(st.review_agent, "model", None))
+        _release_fork_clients(st.review_agent)
+        st.review_agent = None
+        finish_background_review_run(agent, review_run)
+        return
+    if skip_skills:
+        prompt = getattr(agent, "_MEMORY_REVIEW_PROMPT", _MEMORY_REVIEW_PROMPT)
     _track_review_fork(agent, st.review_agent, register=True)
     from hermes_cli.plugins import set_thread_tool_whitelist, clear_thread_tool_whitelist
     review_whitelist, configured_extra_tools = _review_tool_whitelist(st.review_agent, task_cfg, review_memory)
+    if skip_skills:  # dispatch-side only: the advertised tools[] (and prompt cache) are unchanged
+        review_whitelist.discard("skill_manage")
+        configured_extra_tools.discard("skill_manage")
     extra_list = ", ".join(sorted(configured_extra_tools))
-    deny_extra = f" Configured extra tools also allowed: {extra_list}." if configured_extra_tools else ""
+    # The dispatcher formats {tool_name} later. Configured names must remain literal
+    # or a stray brace can raise during denial and the caller will fail open.
+    literal_extras = extra_list.replace("{", "{{").replace("}", "}}")
+    deny_extra = f" Configured extra tools also allowed: {literal_extras}." if configured_extra_tools else ""
     prompt_extra = f" Exception — these configured tools are also allowed: {extra_list}." if configured_extra_tools else ""
     # Keep the deny/prompt wording in sync with the whitelist: a memory-less review must not
     # tell the model that memory is available, or it will burn iterations on denied calls.
     memory_phrase_deny = " and memory for notes (add only)" if "memory" in review_whitelist else ""
     memory_phrase_prompt = "memory and skill " if "memory" in review_whitelist else "skill "
+    if skip_skills:
+        memory_phrase_prompt = "memory "
     set_thread_tool_whitelist(
         review_whitelist,
         deny_msg_fmt=(
             "Background review denied non-whitelisted tool: "
-            "{tool_name}. Allowed here: skill_view/skills_list/read_file/search_files to read, "
-            "skill_manage(action='patch'|...) to change skills"
+            "{tool_name}. Allowed here: skill_view/skills_list/read_file/search_files to read"
+            + (", skill_manage(action='patch'|...) to change skills" if "skill_manage" in review_whitelist else "")
             + memory_phrase_deny + "." + deny_extra + " Do not retry {tool_name}."
         ),
     )
@@ -1602,23 +1581,16 @@ def _run_review_fork(
     try:
         if review_run is None or review_run.begin_request(st.review_agent):
             # Routed -> digest (cache cold anyway); same model -> full snapshot (warm cache reads).
-            _result = st.review_agent.run_conversation(
-                user_message=(
+            result = st.review_agent.run_conversation(
+                user_message=_review_user_message(st.review_agent, (
                     prompt + "\n\nYou can only call " + memory_phrase_prompt +
                     "management tools. Other tools will be denied "
                     "at runtime — do not attempt them." + prompt_extra
-                ),
+                ), media),
                 conversation_history=_digest_history(messages_snapshot) if _routed else messages_snapshot,
             )
-            _res = _result if isinstance(_result, dict) else {}
-            st.finished = not (_res.get("interrupted") or _res.get("failed") or (
-                review_run is not None and review_run.cancel_requested.is_set()))
-            if st.finished:
-                # Before request_done is published (finally below): the exit linger stops waiting
-                # on that event, and the process may end right after it.
-                _settle_owed_review(review_run)
-        if not st.finished:
-            _return_superseded_owed_attempt(agent, review_run)
+            if review_run is not None and isinstance(result, dict) and result.get("completed"):
+                review_run.examined = True
     finally:
         clear_thread_tool_whitelist()
         # Attribute usage to the PARENT session. Snapshot BEFORE unregister/close so counters
@@ -1636,91 +1608,25 @@ def _run_review_fork(
     st.review_agent = None
 
 
-def _settle_owed_review(review_run: Optional[_BackgroundReviewRun]) -> None:
-    """``carry_owed_reviews``: this review finished, so the session no longer owes it."""
-    session, token = getattr(review_run, "owed_session", None), getattr(review_run, "owed_token", None)
-    if session and token:
-        with suppress(Exception):
-            from agent import owed_review
-
-            owed_review.settle(session, token)
-
-
-def _return_superseded_owed_attempt(
-    agent: Any, review_run: Optional[_BackgroundReviewRun], *, own_session_only: bool = False,
-) -> None:
-    """``carry_owed_reviews``: a review the agent's next live turn cancelled spent no attempt of its own.
-
-    This session's own review: that turn's review covers the whole conversation, so the attempt goes back
-    and the pid stays (:func:`owed_review.refund`). Another session's debt this process claimed (the
-    finite-turn drain): the claim goes back too, for the next run (:func:`owed_review.release`). A teardown
-    cancel, a failure or an exit-linger budget cut is not a supersede and still counts. Never raises.
-
-    Two callers may both try for one run: the fork's exit, before ``request_done`` is published, so the live
-    turn's own mark sees the returned attempt; and the live-turn canceller when the fork has not acknowledged
-    within its bounded wait (``own_session_only``), so the attempt is back before that turn marks again. Which
-    of them gives it back is decided by the marker's counted-token ledger under its file lock (exactly once per
-    token, valid after a newer mark), never by in-memory state, so neither caller waits on the other."""
-    if review_run is None or not (review_run.superseded and review_run.cancel_requested.is_set()):
-        return
-    session, token = review_run.owed_session, review_run.owed_token
-    if not (session and token):
-        return
-    own = session == getattr(agent, "session_id", None)
-    if own_session_only and not own:
-        return
-    with suppress(Exception):
-        from agent import owed_review
-
-        if own:
-            owed_review.refund(session, token, reason="superseded_by_live_turn")
-        else:
-            owed_review.release(session, token)
-            logger.info("Owed review superseded by a live turn; claim returned: session=%s", session)
-
-
-def _review_callback_text(actions: list[str]) -> str:
-    """Messaging/TUI form of a review summary. One change keeps the one-line form; several become a list, one
-    change per line, with a staged proposal marked as waiting rather than read as done, and the profile named
-    (the default profile is the agent the chat already is)."""
-    items = list(dict.fromkeys(actions))
-    if len(items) == 1:
-        return t("display.review.summary_callback", summary=items[0])
-    try:
-        from hermes_cli.profiles import current_profile_name
-        who = current_profile_name()
-    except Exception:
-        who = None
-    who = who.capitalize() if who and who != "default" else ""
-    staged = set(_staged_messages(items))
-    lines = [t("display.review.summary_list_item", item=t("display.review.staged_item" if a in staged else "display.review.applied_item", item=a))
-             for a in items]
-    head = t("display.review.summary_list_head_named", who=who) if who else t("display.review.summary_list_head")
-    return head + "\n" + "\n".join(lines)
-
-
-def _staged_messages(items: list[str]) -> list[str]:
-    """The summary lines that are staged proposals (``_action_lines`` returns their tool message verbatim)."""
-    return [a for a in items if "staged for your approval" in a]
-
-
 def _publish_review_summary(agent: Any, actions: list[str]) -> None:
     summary = " · ".join(dict.fromkeys(actions))
-    # ``-Q`` promises stdout carries only the final response; with the one-shot exit linger the
-    # review now finishes while the process is still alive, so its summary goes to the log there.
+    # ``-Q`` promises stdout carries only the final response, so its summary goes to the log.
     if getattr(agent, "suppress_status_output", False):
         logger.info("Background review: %s", summary)
     else:
         agent._safe_print(t("display.review.summary_cli", summary=summary))
     if agent.background_review_callback:
         with suppress(Exception):
-            agent.background_review_callback(_review_callback_text(actions))
+            # Several changes read as a list in a chat, one per line.
+            items = list(dict.fromkeys(actions))
+            shown = summary if len(items) == 1 else "".join(f"\n• {item}" for item in items)
+            agent.background_review_callback(t("display.review.summary_callback", summary=shown))
 
 
 def _run_review_in_thread(
     agent: Any, messages_snapshot: list[dict], prompt: str,
     task_cfg: Optional[dict[str, Any]] = None, review_run: Optional[_BackgroundReviewRun] = None,
-    review_memory: bool = False, explicit: bool = False,
+    review_memory: bool = False, explicit: bool = False, media: Optional[list[tuple[str, str]]] = None,
 ) -> None:
     """Daemon-thread worker: build the fork, run the prompt, surface the action summary via
     ``agent._safe_print`` / ``background_review_callback``. ``review_run`` (from
@@ -1730,7 +1636,6 @@ def _run_review_in_thread(
     See #84423.
     """
     if review_run is not None and review_run.cancel_requested.is_set():
-        _return_superseded_owed_attempt(agent, review_run)
         finish_background_review_run(agent, review_run)
         return
     _set_thread_approval_callback(_bg_review_auto_deny)
@@ -1764,7 +1669,8 @@ def _run_review_in_thread(
         # to devnull and leaves all other threads on the real streams.
         from tools.skills_tool import bind_turn_secret_capture
         with thread_scoped_silence(), bind_turn_secret_capture(_bg_review_skip_secret):
-            _run_review_fork(agent, messages_snapshot, prompt, task_cfg, review_run, st, review_memory, explicit)
+            _run_review_fork(agent, messages_snapshot, prompt, task_cfg, review_run, st, review_memory, explicit,
+                             media=media)
         # A buggy/legacy tool response shape must NOT take down the whole review (the outer
         # except would discard every action the fork DID complete), so coerce to an empty list.
         try:
@@ -1824,7 +1730,7 @@ def spawn_background_review_thread(
     agent: Any, messages_snapshot: list[dict], review_memory: bool = False,
     review_skills: bool = False, focus: Optional[str] = None,
     task_cfg: Optional[dict[str, Any]] = None, review_run: Optional[_BackgroundReviewRun] = None,
-    explicit: bool = False,
+    explicit: bool = False, media: Optional[list[tuple[str, str]]] = None,
 ):
     """Return ``(target, prompt)``; the caller builds the ``threading.Thread`` so test patches of
     ``run_agent.threading.Thread`` keep working. ``focus`` (``/refine [instructions]``) is appended
@@ -1832,7 +1738,8 @@ def spawn_background_review_thread(
     when configured. ``task_cfg`` is the pre-loaded
     ``auxiliary.background_review`` block; when omitted it is read once here. ``explicit``
     (/refine) propagates to the fork's write origin so user-requested reviews keep the full
-    memory operation set."""
+    memory operation set. ``media`` (/refine evidence, ``(path, mime)`` pairs) rides the fork's
+    request as native parts; callers check it first with :func:`check_review_media`."""
     if task_cfg is None:
         task_cfg = _background_review_task_config()
     # Per-agent overrides (agent._MEMORY_REVIEW_PROMPT etc.) keep working.
@@ -1853,9 +1760,10 @@ def spawn_background_review_thread(
         )
 
     def _target() -> None:  # resolves _run_review_in_thread at call time (tests patch it)
+        kwargs = {"media": _media_arg(media)} if media else {}  # (tests patch with the historical signature)
         _run_review_in_thread(
             agent, messages_snapshot, prompt, task_cfg=task_cfg, review_run=review_run,
-            review_memory=review_memory, explicit=explicit)
+            review_memory=review_memory, explicit=explicit, **kwargs)
 
     return _target, prompt
 
@@ -1864,8 +1772,13 @@ __all__ = [
     "_COMBINED_REVIEW_PROMPT",
     "_MEMORY_REVIEW_PROMPT",
     "_SKILL_REVIEW_PROMPT",
+    "PreparedReviewMedia",
+    "ReviewMediaUnavailable",
+    "ReviewMediaUnsupported",
     "build_memory_write_metadata",
+    "check_review_media",
     "load_background_review_settings",
+    "prepare_review_media",
     "spawn_background_review_thread",
     "summarize_background_review_actions",
 ]

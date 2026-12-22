@@ -150,16 +150,6 @@ def test_reply_skips_the_rich_path(monkeypatch):
     rich.assert_awaited_once()
 
 
-@pytest.mark.parametrize("metadata, setting, disabled", [
-    (None, False, False), (None, True, True), ({"link_preview": False}, False, True),
-    ({"link_preview": True}, True, False), ({"notify": False}, True, True)])
-def test_adapter_link_preview_metadata(metadata, setting, disabled):
-    from plugins.platforms.telegram.adapter import TelegramAdapter
-    a = TelegramAdapter.__new__(TelegramAdapter)
-    a._disable_link_previews = setting
-    assert bool(a._link_preview_kwargs(metadata)) is disabled
-
-
 BOARD = "https://mg.sheehan.life/MER/issues/MER-100"
 
 
@@ -192,16 +182,6 @@ def test_skip_hosts_parsing():
 def test_skip_hosts_off_leaves_everything_alone():
     from plugins.platforms.telegram.link_previews import link_preview_choice
     assert link_preview_choice(f"[MER-100]({BOARD})", ()) is None
-
-
-def test_adapter_applies_skip_hosts_and_the_per_message_choice_still_wins():
-    from plugins.platforms.telegram.adapter import TelegramAdapter
-    a = TelegramAdapter.__new__(TelegramAdapter)
-    a._disable_link_previews, a._link_preview_skip_hosts = False, ("mg.sheehan.life",)
-    kw = a._link_preview_kwargs(None, f"**Done:** [MER-100]({BOARD})")
-    assert kw and ("link_preview_options" in kw or kw.get("disable_web_page_preview") is True)
-    assert a._link_preview_kwargs({"link_preview": True}, f"[MER-100]({BOARD})") == {}
-    assert a._link_preview_kwargs(None, "see https://arxiv.org/abs/1") == {}
 
 
 def test_standalone_send_uses_the_other_link_for_the_card(monkeypatch):

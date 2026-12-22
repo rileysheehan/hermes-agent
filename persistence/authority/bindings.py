@@ -128,9 +128,6 @@ class NewSessionBinding:
     created_source: Optional[str]
     legacy_session_id: Optional[str] = None
     lineage: Optional[tuple[SessionId, ...]] = None
-    # Fresh-only creation (``fresh_only``): the exact title the serialized write must find unused
-    # and stamp as the user's title; None for every ordinary creation.
-    fresh_title: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require_text(self, ("profile_id", "principal_id", "request_id", "session_id", "route"))
@@ -298,6 +295,10 @@ class SessionBindingRepository(Protocol):
 
     def local_session_ids(self) -> list[SessionId]:
         """Every id holding a creation receipt, in store order."""
+        ...
+
+    def acp_session_ids(self) -> list[SessionId]:
+        """Ids that can hold an ACP policy receipt, read from the indexed ``sessions`` table: rows created as ``source='acp'`` and rows a peer refresh relabelled ``source='local'`` that keep ``created_source='acp'``, and open legacy ``source='local'`` rows with no ``created_source`` that hold a receipt. A candidate is only a lookup key; the receipt's own policy still decides."""
         ...
 
     def list_lineages(self) -> list[LocalLineage]:

@@ -160,3 +160,14 @@ def test_the_local_viewer_summary_also_goes_to_the_conversation(client_env, monk
     worker.join(5)
     assert published == [("review.summary", "💾 Memory updated: one fact")]   # the viewer frame is unchanged
     assert sent == [("run-1", "💾 Memory updated: one fact")] * expected
+
+
+def test_several_learned_changes_read_as_a_list():
+    from types import SimpleNamespace
+    from agent.background_review import _publish_review_summary
+    got = []
+    agent = SimpleNamespace(suppress_status_output=True, background_review_callback=got.append)
+    _publish_review_summary(agent, ["Memory updated"])
+    _publish_review_summary(agent, ["Memory updated", "Skill 'deploy' patched", "Memory updated"])
+    assert got[0].endswith("review: Memory updated")
+    assert got[1].splitlines()[1:] == ["• Memory updated", "• Skill 'deploy' patched"]

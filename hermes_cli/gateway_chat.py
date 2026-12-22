@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 import uuid
 
-from hermes_cli.gateway_client import RESUME_KEY_MISMATCH, GatewayClientError, connect_gateway
+from hermes_cli.gateway_client import RESUME_KEY_MISMATCH, GatewayClientError, GatewayUnavailableError, connect_gateway
 from hermes_cli.gateway_connection import RESUME_REFUSALS
 
 logger = logging.getLogger(__name__)
@@ -23,7 +23,7 @@ _UNSUPPORTED = (
     "run_budget", "verbose", "compact",
 )
 _POLICY = ("model", "provider", "reasoning", "toolsets", "max_turns", "base_url", "ignore_rules", "api_key",
-           "yolo", "safe_mode", "ignore_user_config", "skills", "checkpoints", "accept_hooks", "pass_session_id", "fresh_only", "exclude_parent_authority")
+           "yolo", "safe_mode", "ignore_user_config", "skills", "checkpoints", "accept_hooks", "pass_session_id")
 # Where each refused option lives now; the refusal names it so the user is not left guessing.
 _RELOCATED = {
     "image": "`hermes --tui` or the Desktop app to attach the image",
@@ -112,12 +112,6 @@ def wants_latest(args):
 
 
 def validate_options(args):
-    if getattr(args, 'exclude_parent_authority', False) and not all(
-            getattr(args, name, False) for name in ('fresh_only', 'ignore_user_config', 'ignore_rules')):
-        raise GatewayClientError('--exclude-parent-authority requires fresh-only config-only rule-free creation.')
-    if getattr(args, 'fresh_only', False) and not (
-            continue_title(args) and getattr(args, 'create_if_missing', False)):
-        raise GatewayClientError('--fresh-only requires -c <name> --create-if-missing; it never resumes.')
     unsupported = [name for name in _UNSUPPORTED if getattr(args, name, None)]
     if getattr(args, "create_if_missing", False) and not continue_title(args):
         unsupported.append("create-if-missing without -c <name>")
@@ -198,7 +192,8 @@ async def run_gateway_chat(args, emitter=None):
     # Finite: answer one prompt and exit (-z, --oneshot, -Q, stream-json, or -q off a TTY).
     oneshot = bool(oneshot_prompt or getattr(args, "oneshot_exit", False) or quiet or
                    (query and not (sys.stdin.isatty() and sys.stdout.isatty())))
-    async with connect_gateway() as client:
+    # A finite run starting the gateway itself wakes no bot or cron ticker the user never asked for.
+    async with connect_gateway(sessions_only=oneshot) as client:
         description = await client.rpc("runtime.describe")
         title = continue_title(args)
         create_if_missing = bool(title and getattr(args, "create_if_missing", False))
@@ -249,7 +244,7 @@ async def run_gateway_chat(args, emitter=None):
             missing = sorted(set(policy) - set(parameters))
             if missing:
                 raise GatewayClientError("Gateway does not support creation options: " + ", ".join(missing))
-            snapshot = await create_session(client, args, source, policy)
+            snapshot = await client.rpc("session.create", request_id=uuid.uuid4().hex, source=source, **policy)
             if (warning := (snapshot.get("info") or {}).get("config_warning")) and not isinstance(oneshot_prompt, str):
                 print(f"Warning: {warning}", file=sys.stderr)
         if not isinstance(oneshot_prompt, str):  # main's -z writes nothing to stderr on success
@@ -268,7 +263,7 @@ async def run_gateway_chat(args, emitter=None):
         view.unattended = isinstance(oneshot_prompt, str)
         view.resume_footer = oneshot and not quiet
         if (getattr(args, "resume", None) or title or latest) and not quiet:
-            from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
+            from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY
             for row in snapshot.get("messages", []):
                 # A micro-compaction merge (model_only) is not printed: its original prompts are.
                 metadata = row.get("display_metadata")
@@ -276,25 +271,6 @@ async def run_gateway_chat(args, emitter=None):
                 if row.get("role") in {"user", "assistant"} and isinstance(row.get("content"), str) and not merged:
                     print(f"{row['role']}: {row['content']}")
         return await view.run(query, oneshot=oneshot)
-
-
-async def create_session(client, args, source, policy):
-    """One creation attempt. A pre-dispatch id survives a lost reply for read-only reconciliation."""
-    request_id = uuid.uuid4().hex
-    fresh = getattr(args, 'fresh_only', False)
-    if fresh:
-        print('Creation request: ' + request_id, file=sys.stderr, flush=True)
-    snapshot = await client.rpc('session.create', request_id=request_id, source=source, **policy)
-    if fresh:
-        check_fresh_snapshot(args, snapshot)
-    return snapshot
-
-
-def check_fresh_snapshot(args, snapshot):
-    """An advertised fresh-only owner must return the requested policy without history."""
-    check_resume_policy(args, snapshot)
-    if snapshot.get('messages') or snapshot.get('message_count', 0):
-        raise GatewayClientError('Fresh-only creation returned prior history; no query sent.')
 
 
 _RESUME_POLICY_MISMATCH = "Resume retains gateway session policy; creation overrides are unsupported on resume."
@@ -376,14 +352,10 @@ def check_resume_policy(args, snapshot):
 
 def _register_terminal_process() -> None:
     """The chat client is still a terminal on this HERMES_HOME: record it in the process ledger
-    (purpose ``cli`` is never update-reapable) and warn once when another install shares the home."""
+    (purpose ``cli`` is never update-reapable)."""
     from hermes_cli.process_identity import register_self
-    from hermes_cli.shared_profile_warning import shared_profile_warning
 
     register_self("cli")
-    warning = shared_profile_warning()
-    if warning:
-        print(f"Warning: {warning}", file=sys.stderr)
 
 
 def launch_from_args(args) -> int:
@@ -442,7 +414,12 @@ def launch_from_args(args) -> int:
     except (GatewayClientError, OSError, TimeoutError, WebSocketException) as exc:
         # WebSocket errors can embed credential URLs/remote bodies.
         message = str(exc) if isinstance(exc, GatewayClientError) else "Gateway connection/read failed; no local fallback"
-        return failed(message, 2 if isinstance(exc, GatewayClientError) and ("Unsupported" in message or "unsupported" in message) else 1)
+        code = 2 if isinstance(exc, GatewayClientError) and ("Unsupported" in message or "unsupported" in message) else 1
+        from storage_user_copy import disk_full_notice, out_of_space, says_disk_full  # failure path only
+        # A gateway that cannot start or store a session says neither why; one that went away mid-turn is not this.
+        if code == 1 and (out_of_space if isinstance(exc, GatewayUnavailableError) else says_disk_full)(exc):
+            message = disk_full_notice("Hermes could not start this chat.")
+        return failed(message, code)
     except KeyboardInterrupt:
         print("Detached; accepted work continues at the gateway.", file=sys.stderr)
         if emitter is not None:

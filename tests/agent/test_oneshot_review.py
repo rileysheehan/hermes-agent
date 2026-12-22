@@ -1,14 +1,9 @@
-"""One-shot runs (``hermes chat -q``/``-Q``) keep their post-turn review (#126417).
-
-Covers: the exit linger that lets an in-flight review land, the deferred-queue flush at exit, the
-opt-in one-shot learning mode (skill_manage kept, memory reviewed after a substantive turn), the
-standing ``focus`` for automatic reviews, and ``-Q`` stdout staying clean when the review now
-finishes inside the process.
+"""Board runs (``hermes chat -q``/``-Q``) are reviewed: the opt-in one-shot learning mode, the standing
+``focus`` for automatic reviews, and ``-Q`` stdout staying clean.
 """
 
 from __future__ import annotations
 
-import threading
 import types
 
 import pytest
@@ -35,49 +30,6 @@ def _cfg(monkeypatch, **task):
 
 def _tools(*names):
     return [{"type": "function", "function": {"name": n}} for n in names]
-
-
-# ── exit linger ───────────────────────────────────────────────────────────────
-
-
-def test_drain_waits_for_in_flight_review_and_reports_completion(monkeypatch):
-    _cfg(monkeypatch, linger_timeout_s=5)
-    agent = types.SimpleNamespace(session_id="s1", _background_review_run=None)
-    run = br.prepare_background_review_run(agent)
-    threading.Timer(0.05, br.finish_background_review_run, args=(agent, run)).start()
-    assert br.drain_background_review(agent) is True
-    assert agent._background_review_run is None
-
-
-def test_drain_is_bounded_and_zero_disables_it(monkeypatch):
-    _cfg(monkeypatch, linger_timeout_s=0)
-    agent = types.SimpleNamespace(session_id="s2", _background_review_run=None)
-    br.prepare_background_review_run(agent)
-    assert br.drain_background_review(agent) is False           # 0 = do not linger
-    assert br.drain_background_review(agent, timeout=0.05) is False  # a stuck review is abandoned
-
-
-def test_drain_without_a_review_returns_immediately(monkeypatch):
-    _cfg(monkeypatch)
-    assert br.drain_background_review(types.SimpleNamespace(session_id="s3", _background_review_run=None)) is False
-    assert br.drain_background_review(None) is False
-
-
-def test_drain_flushes_a_deferred_review_before_waiting(monkeypatch):
-    """A review parked in the idle queue lives only in this process: dispatch it at exit."""
-    from agent.review_idle_queue import QUEUE
-
-    _cfg(monkeypatch, linger_timeout_s=1)
-    spawned = []
-    agent = types.SimpleNamespace(session_id="s4", _background_review_run=None)
-    agent._spawn_background_review_now = lambda **kw: spawned.append(kw)
-    item = types.SimpleNamespace(session_key="s4", agent=agent, kwargs={"review_memory": True})
-    with QUEUE._lock:
-        QUEUE._pending["s4"] = item
-    monkeypatch.setattr(QUEUE, "_still_enabled", lambda _item: True)
-    br.drain_background_review(agent)
-    assert spawned == [{"review_memory": True}]
-    assert QUEUE.pending_count() == 0
 
 
 # ── opt-in one-shot learning ──────────────────────────────────────────────────

@@ -18,10 +18,10 @@ import pytest
 import gateway.run  # module-level: its first import probes the checkout (home_io_guard)
 import gateway.session_controls
 from gateway import session_client_env as sce
-from gateway.session_context import client_env, get_session_env, take_client_env_value
+from gateway.session_context import client_env, get_session_env
 from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
-ALLOW = ("PAPERCLIP_*", "HERMES_RESUME_UNCHANGED_PREFIX_*", "EXACT_NAME")
+ALLOW = ("PAPERCLIP_*", "EXACT_NAME")
 
 @pytest.fixture(autouse=True)
 def _no_inbox_continue(monkeypatch):
@@ -52,7 +52,7 @@ def test_patterns_read_the_gateway_list_and_ignore_bare_star():
 
 @pytest.mark.parametrize("name,ok", [
     ("PAPERCLIP_API_KEY", True), ("PAPERCLIP_", True), ("EXACT_NAME", True), ("EXACT_NAME_2", False),
-    ("HERMES_RESUME_UNCHANGED_PREFIX_SHA256", True), ("OTHER", False),
+    ("OTHER", False),
     # Always refused, whatever the allowlist says.
     ("PATH", False), ("HOME", False), ("HERMES_HOME", False), ("PYTHONPATH", False), ("LD_PRELOAD", False),
     ("DYLD_INSERT_LIBRARIES", False), ("_HERMES_FORCE_OPENAI_API_KEY", False), ("HERMES_SESSION_ID", False),
@@ -106,14 +106,12 @@ def test_stash_is_bounded():
 
 def test_scope_binds_for_the_admission_and_resets(monkeypatch):
     monkeypatch.setenv("PAPERCLIP_RUN_ID", "gateway-process-value")
-    sce.stash("s1", "req1", {"PAPERCLIP_RUN_ID": "run-1", "HERMES_RESUME_UNCHANGED_PREFIX_CHARS": "900"})
+    sce.stash("s1", "req1", {"PAPERCLIP_RUN_ID": "run-1"})
     row = {"target_session_id": "s1", "request_id": "req1", "admission_id": "a1"}
     with sce.client_env_scope(row) as env:
         assert env["PAPERCLIP_RUN_ID"] == "run-1"
         assert client_env()["PAPERCLIP_RUN_ID"] == "run-1"
         assert get_session_env("PAPERCLIP_RUN_ID") == "run-1"
-        assert take_client_env_value("HERMES_RESUME_UNCHANGED_PREFIX_CHARS") == "900"
-        assert take_client_env_value("HERMES_RESUME_UNCHANGED_PREFIX_CHARS") is None  # read once
     assert client_env() == {}
     assert get_session_env("PAPERCLIP_RUN_ID") == "gateway-process-value"
     # A second execution of the same admission (an owner replay) gets nothing.
@@ -279,7 +277,7 @@ def test_submit_params_carry_client_env_only_on_a_finite_turn(monkeypatch):
     monkeypatch.setattr(gateway_agent, "_client_env_for_turn", lambda: {"PAPERCLIP_RUN_ID": "r1"})
     agent = object.__new__(gateway_agent.GatewayAgent)
     agent.__dict__.update(_voice_turn_pending=False, _pending_cli_user_message=None, clarify_callback=None,
-                          _moa_preset=None)
+                          _moa_preset=None, _client_surface_pending=None)
     agent.__dict__["_finite"] = True
     monkeypatch.setattr(gateway_agent.GatewayAgent, "session_id", property(lambda self: "s1"))
     # v0.22.5 _submit_params also reads the session snapshot and any pending /model --once pick.
