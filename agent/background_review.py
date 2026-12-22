@@ -1617,7 +1617,10 @@ def _publish_review_summary(agent: Any, actions: list[str]) -> None:
         agent._safe_print(t("display.review.summary_cli", summary=summary))
     if agent.background_review_callback:
         with suppress(Exception):
-            agent.background_review_callback(t("display.review.summary_callback", summary=summary))
+            # Several changes read as a list in a chat, one per line.
+            items = list(dict.fromkeys(actions))
+            shown = summary if len(items) == 1 else "".join(f"\n• {item}" for item in items)
+            agent.background_review_callback(t("display.review.summary_callback", summary=shown))
 
 
 def _run_review_in_thread(
