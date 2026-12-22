@@ -787,7 +787,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # conversation's reasoning config verbatim so its request bytes keep the parent's warm
         # prompt-cache prefix (#30532). Set provider/model below to route the review to another model
         # if you want a different effort level; a one-time warning says so when the key is set.
-        "background_review": {"enabled": True, **_aux(120)},
+        # oneshot_learning (default false) reviews a substantive one-shot (-q/-Q) turn
+        # (oneshot_min_tool_calls, default = the skill nudge interval) for installs that resume one
+        # session per run. focus (default unset) is appended to every AUTOMATIC review.
+        "background_review": {"enabled": True, "oneshot_learning": False,
+                              "focus": "", **_aux(120)},
         # No reasoning_effort on MoA blocks by design — configured PER SLOT in the preset
         # (moa.presets.<name>.reference_models[].reasoning_effort / aggregator.reasoning_effort).
         "moa_reference": _aux(900, reasoning_effort=False),
