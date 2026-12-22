@@ -19,6 +19,9 @@ UI_TRANSPORT_SOURCES = frozenset({"tui", "desktop"})
 # Finite non-interactive CLI runs (``hermes chat -q``/``--oneshot``, ``hermes -z``) get their own source so human
 # pickers hide them without title/cwd heuristics; ``hermes -c`` still treats them as CLI history.
 ONESHOT_SOURCE = "oneshot"
+# Sessions whose turns belong to the process that launched them: a one-shot, or an orchestrator's
+# ``chat -q --source tool`` run. Once that process is gone nothing may keep working for it.
+RUN_SOURCES = frozenset({ONESHOT_SOURCE, "tool"})
 CLI_FAMILY_SOURCES = frozenset({"cli", ONESHOT_SOURCE})
 
 # The owner's own local surfaces: the only sources that carry OpenAI Daybreak (agent.daybreak). It is the

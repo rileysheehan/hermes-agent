@@ -1470,7 +1470,8 @@ class AuthorityConnection:
                 if exc.reason == 'storage_unavailable':
                     return
                 raise
-            if policy.get('source') != 'oneshot':
+            from agent.session_source import RUN_SOURCES
+            if policy.get('source') not in RUN_SOURCES:
                 return
             # Recheck after awaiting the receipt read: a new viewer may have attached meanwhile.
             live = self.authority.sessions.get(ref.session_id)
@@ -1479,7 +1480,7 @@ class AuthorityConnection:
             handle = self.authority._handle(ref)
             if handle.execution_state == 'running':
                 await self.interrupt(ref, {'execution_generation': handle.execution_generation})
-                logger.info('client_gone session=%s source=oneshot action=interrupt', ref.session_id)
+                logger.info('client_gone session=%s source=%s action=interrupt', ref.session_id, policy.get('source'))
         except Exception:  # a failed stop must not keep this socket's sessions attached
             logger.warning('client_gone stop failed session=%s', ref.session_id, exc_info=True)
 

@@ -58,6 +58,26 @@ async def test_finished_process_resumes_the_parent_with_no_viewer(tmp_path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('source, turns', [('tool', 0), ('oneshot', 0), ('gui', 1)])
+async def test_a_late_result_never_starts_a_turn_for_a_run_that_is_gone(tmp_path, monkeypatch, source, turns):
+    """A one-shot or orchestrator run that was stopped or finished has no process behind it: its background
+    process's exit is a note for the next run, not a turn nobody launched (it restarted work after a stop)."""
+    from gateway.session_local import create_local_session
+    runner, authority, _ref, actor = await _local(tmp_path, monkeypatch)
+    try:
+        ref = create_local_session(authority, actor, dict(request_id=source, source=source, model='fixture', toolsets=[]))
+        target = _target(runner, authority, ref)
+        evt = _process_event(authority, ref, target, 'proc_late')
+        assert await runner._deliver_completion_notification('[finished] RESULT_proc_late', evt) is True
+        seen = _turns(runner, authority, target, 'proc_late')
+        await authority._drain(ref)
+        assert len(seen) == turns
+        assert len(_notes(authority, target, 'proc_late')) == 1 - turns
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('reason', ['ws_orphan_reap', 'startup_orphan_reap', 'agent_close'])
 async def test_row_ended_without_the_user_reopens_for_the_result(tmp_path, monkeypatch, reason):
     """The orphan reaper ends the row of a viewer that vanished (a sleeping laptop): that is not the
