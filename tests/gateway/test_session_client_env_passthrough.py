@@ -175,6 +175,7 @@ class _Authority:
         # The owner finds the profile home through its storage handle's scope.
         self.persistence = types.SimpleNamespace(scope=types.SimpleNamespace(profile_dir=str(db_path.parent)))
         self.submitted = []
+        self.runner = None  # v1.1.0 submit cancels the session's prewarm through it
 
     def authorize(self, actor, ref, permission):  # v1.0.0 submit authorizes first
         return None

@@ -73,9 +73,10 @@ def _pin_matched_entries(store: MemoryStore, payload: dict[str, Any]) -> Optiona
         if result.get("success"):
             payload["operations"] = [op if entry is None else {**op, "matched_entry": entry}
                                      for op, entry in zip(payload["operations"], result["matched_entries"])]
-    elif payload.get("action") in _BG_DELETE_ACTIONS:
-        result = store.resolve_entry(target, payload.get("old_text") or "", payload["action"])
-        if result.get("success"):
+    elif payload.get("action") in (*_BG_DELETE_ACTIONS, "add"):
+        result = store.resolve_entry(target, payload.get("old_text") or "", payload["action"],
+                                     content=payload.get("content"))
+        if result.get("success") and payload["action"] != "add":
             payload["matched_entry"] = result["matched_entry"]
     else:
         return None
@@ -255,15 +256,16 @@ def consolidation_archive_path() -> Path:
     return get_memory_dir() / "consolidated.jsonl"
 
 
-def _consolidation_replacement(op: dict[str, Any]) -> Optional[str]:
+def _consolidation_replacement(op: dict[str, Any], *, singleton: bool) -> Optional[str]:
     """The text that takes the archived entry's place: a replace's new entry, a patch's entry with its one span
-    spliced (the store applies the same splice), None for a remove or a patch the store will refuse."""
+    spliced (the store applies the same splice; *singleton*: the write is this one op), None for a remove or a
+    patch the store will refuse."""
     content = op.get("content") if op.get("content") is not None else op.get("new_text")
     if op.get("action") == "replace":
         return content
     if op.get("action") == "patch" and isinstance(op.get("matched_entry"), str) and op.get("old_text") and content:
         from tools.memory_tool_store import _patch_entry
-        return _patch_entry(op["matched_entry"], op["old_text"], str(content))[0]
+        return _patch_entry(op["matched_entry"], op["old_text"], str(content), singleton=singleton)[0]
     return None
 
 
@@ -275,8 +277,9 @@ def _archive_before_consolidation(store, payload: dict[str, Any]) -> Optional[st
         return unmatched
     import time
     from tools.skill_provenance import get_current_write_origin
+    singleton = payload.get("action") != "batch" or len(payload.get("operations") or ()) == 1
     rows = [{"ts": time.time(), "target": payload.get("target", "memory"), "action": op["action"],
-             "entry": op.get("matched_entry"), "replacement": _consolidation_replacement(op),
+             "entry": op.get("matched_entry"), "replacement": _consolidation_replacement(op, singleton=singleton),
              "origin": get_current_write_origin()}
             for op in destructive_ops(payload)]
     try:
