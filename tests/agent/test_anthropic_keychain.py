@@ -59,6 +59,35 @@ class TestReadClaudeCodeCredentialsFromKeychain:
 
 
 @pytest.mark.platforms("macos")
+@pytest.mark.parametrize("lookup, flag", [
+    (_read_claude_code_credentials_from_keychain, "-w"),
+    (_find_claude_code_keychain_item, "-g"),
+])
+def test_same_service_items_are_scoped_to_the_login_account(monkeypatch, lookup, flag):
+    import pwd
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pwd, "getpwuid", lambda _: SimpleNamespace(pw_name="actual-login"))
+
+    # A stale service-only match must never be read or considered for mirror writes.
+    def security(args, **kwargs):
+        account = args[args.index("-a") + 1] if "-a" in args else "stale-login"
+        payload = json.dumps({"claudeAiOauth": {"accessToken": account}})
+        if args[-1] == "-w":
+            return subprocess.CompletedProcess(args, 0, payload, "")
+        return subprocess.CompletedProcess(args, 0, f'"acct"<blob>="{account}"\n',
+                                           f'password: 0x{payload.encode().hex()}\n')
+
+    with patch("agent.anthropic_credentials.subprocess.run", side_effect=security) as run:
+        result = lookup()
+    if flag == "-w":
+        assert result["accessToken"] == "actual-login"
+    else:
+        assert result[0] == "actual-login"
+    assert run.call_args.args[0][-3:] == ["-a", "actual-login", flag]
+
+
+@pytest.mark.platforms("macos")
 class TestReadClaudeCodeCredentialsPriority:
     """Bug 4: Keychain must be checked before the JSON file."""
 

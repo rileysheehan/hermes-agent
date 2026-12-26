@@ -395,6 +395,18 @@ def _decode_keychain_attr(match: Optional[re.Match[str]]) -> str:
     return match.group("text") or ""
 
 
+def _claude_code_keychain_lookup(flag: str) -> list[str]:
+    # Darwin only. Account and service together identify Claude Code's login item:
+    # a service-only search can select a stale item belonging to another account.
+    import pwd
+
+    try:
+        account = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError as e:
+        raise KeychainUnreadableError("cannot determine the macOS login account") from e
+    return ["security", "find-generic-password", "-s", _CLAUDE_CODE_KEYCHAIN_SERVICE, "-a", account, flag]
+
+
 def _find_claude_code_keychain_item() -> Optional[tuple[str, dict[str, Any]]]:
     """``(account, payload)`` of the ``Claude Code-credentials`` login Keychain item, or None.
 
@@ -408,7 +420,7 @@ def _find_claude_code_keychain_item() -> Optional[tuple[str, dict[str, Any]]]:
         return None
     try:
         result = subprocess.run(
-            ["security", "find-generic-password", "-s", _CLAUDE_CODE_KEYCHAIN_SERVICE, "-g"],
+            _claude_code_keychain_lookup("-g"),
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, stdin=subprocess.DEVNULL,
             check=False,
         )
@@ -440,11 +452,11 @@ def _read_claude_code_keychain_payload() -> Optional[dict[str, Any]]:
         return None
     try:
         result = subprocess.run(
-            ["security", "find-generic-password", "-s", _CLAUDE_CODE_KEYCHAIN_SERVICE, "-w"],
+            _claude_code_keychain_lookup("-w"),
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5, stdin=subprocess.DEVNULL,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (KeychainUnreadableError, OSError, subprocess.TimeoutExpired):
         logger.debug("Keychain: security command not available or timed out")
         return None
     if result.returncode != 0:
