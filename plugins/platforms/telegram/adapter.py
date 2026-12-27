@@ -313,7 +313,7 @@ def check_telegram_requirements() -> bool:
 from plugins.platforms.telegram.telegram_markdown import (
     degrade_unrenderable_links, escape_rich_currency_dollars, normalize_rich_latex, to_markdown_v2)
 from plugins.platforms.telegram.rich_markdown import (
-    RICH_EMAIL_TOKEN_RE, escape_literal_hash_prefixes, rich_normalize_linebreaks)
+    RICH_EMAIL_TOKEN_RE, compact_tables, escape_literal_hash_prefixes, has_heading, rich_normalize_linebreaks)
 from plugins.platforms.telegram.rich_parts import edit_rich_parts, resume_rich_parts, send_rich_parts
 
 
@@ -509,6 +509,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # separate opt-in (Desktop can leave rich draft frames overlaid): off keeps native draft transport
         # but skips rich draft rendering; the final reply still lands via sendRichMessage.
         self._rich_messages_enabled: bool = self._coerce_bool_extra("rich_messages", False)
+        self._rich_headings_enabled: bool = self._coerce_bool_extra("rich_headings", False)
+        self._rich_compact_tables: bool = self._coerce_bool_extra("rich_compact_tables", False)
         # CJK stays on legacy MarkdownV2 by default (Desktop/macOS garble, #47653); opt-in for unaffected clients.
         self._allow_cjk_rich_messages: bool = self._coerce_bool_extra("allow_cjk_rich_messages", False)
         self._rich_drafts_enabled, self.DRAFT_STREAM_PREFIX_STABLE = self._coerce_bool_extra("rich_drafts", False), self._coerce_bool_extra("plain_drafts", False)
@@ -1212,6 +1214,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return True
         if re.search(r"(?m)^<details\b|^</details>|^<summary\b|^</summary>", content):
             return True
+        if getattr(self, "_rich_headings_enabled", False) and has_heading(content):  # opt-in: MarkdownV2 only bolds one
+            return True
         return "$$" in content
 
     def _rich_delivery_enabled(self) -> bool:
@@ -1273,6 +1277,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         escaping destroys table pipes. Currency ``$`` is escaped so two amounts never pair as inline math."""
         payload: dict[str, Any] = {"markdown": degrade_unrenderable_links(
             escape_rich_currency_dollars(rich_normalize_linebreaks(escape_literal_hash_prefixes(normalize_rich_latex(content)))))}
+        if getattr(self, "_rich_compact_tables", False):
+            payload["markdown"] = compact_tables(payload["markdown"])
         if skip_entity_detection or RICH_EMAIL_TOKEN_RE.search(content):
             payload["skip_entity_detection"] = True
         return payload

@@ -1574,6 +1574,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # Bot API 10.1 native rich messages (tables/task lists/math). Off = legacy MarkdownV2,
             # since rich messages are hard to copy as plain text.
             "rich_messages": False,
+            # With rich_messages: a reply with a "# heading" goes rich too (MarkdownV2 shows it as a bold line).
+            "rich_headings": False,
+            # Rich tables with small cell indents: four short columns fit a phone instead of scrolling sideways.
+            "rich_compact_tables": False,
             # rich_drafts (experimental): rich DM previews; off: Desktop/macOS overlays draft frames.
             "rich_drafts": False, "plain_drafts": False,  # plain: raw previews that only grow
             # CJK stays on legacy MarkdownV2 (Telegram Desktop/macOS garbles rich CJK, #47653);

@@ -1,7 +1,10 @@
 """Normalization for Telegram's permissive Rich Markdown block parser."""
 
+import html
 import re
 from bisect import bisect_left, bisect_right
+
+from plugins.platforms.telegram.rich_code_regions import rich_code_regions, strip_code
 
 # An email-shaped token (incl. provider-prefixed ``openai:user@example.com``): Telegram's rich entity
 # detection can auto-link it into an invalid email entity and reject the whole message
@@ -225,6 +228,14 @@ def escape_literal_hash_prefixes(text: str) -> str:
     return "".join(out) + text[last:]
 
 
+_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+\S", re.MULTILINE)
+
+
+def has_heading(text: str) -> bool:
+    """Whether *text* holds an ATX heading outside code (a shell comment in a fence is not one)."""
+    return bool(_HEADING_RE.search(strip_code(text)))
+
+
 # Rich-message regions whose internal newlines must stay bare (Telegram renders them natively):
 # fenced code blocks OR GFM pipe-table blocks (header row, delimiter row, data rows).
 _RICH_PROTECTED_REGION_RE = re.compile(
@@ -296,3 +307,61 @@ def rich_normalize_linebreaks(text: str) -> str:
         pos = m.end()
     out.append(re.sub(r'(?<!\n)\n(?!\n)', '  \n', _rich_separate_ordered_lists(text[pos:])))
     return ''.join(out)
+
+
+_TOP_LEVEL_ROW_RE = re.compile(r" {0,3}(?!>|[-+*][ \t]|\d+[.)][ \t])\S")
+_CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
+_CELL_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+_CELL_ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
+_CELL_TAG_RE = re.compile(r"</?(?:b|strong|i|em|u|ins|s|del|code|mark|sub|sup)>|<br[ \t]*/?>", re.IGNORECASE)
+_CELL_STYLES = (
+    (re.compile(r"\[([^\[\]]+)\]\(([^()\s]+)\)"), r'<a href="\2">\1</a>'),
+    (re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1"), r"<b>\2</b>"),
+    (re.compile(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])|(?<!\w)_(?=[^\s_])(.+?)(?<=[^\s_])_(?!\w)"), r"<i>\1\2</i>"),
+    (re.compile(r"~~(?=\S)(.+?)(?<=\S)~~"), r"<s>\1</s>"),
+)
+
+
+def _row_cells(line: str) -> list[str]:
+    line = line.strip()
+    line = line[1:] if line.startswith("|") else line
+    line = line[:-1] if line.endswith("|") and not line.endswith("\\|") else line
+    return [cell.strip() for cell in _CELL_SPLIT_RE.split(line)]
+
+
+def _cell_html(cell: str) -> str:
+    """One cell's inline Markdown as HTML: code, escapes and tags are set aside before the rest is styled."""
+    held: list[str] = []
+
+    def hold(value: str) -> str:
+        held.append(value)
+        return f"\0{len(held) - 1}\0"
+    cell = _CELL_CODE_RE.sub(lambda m: hold(f"<code>{html.escape(m[2].strip().replace(chr(92) + '|', '|'))}</code>"),
+                             cell.replace("\0", ""))
+    cell = _CELL_ESCAPE_RE.sub(lambda m: hold(html.escape(m[1])), cell)
+    cell = _CELL_TAG_RE.sub(lambda m: hold(m[0]), cell)
+    cell = html.escape(html.unescape(cell))
+    for pattern, tag in _CELL_STYLES:
+        cell = pattern.sub(tag, cell)
+    return re.sub(r"\0(\d+)\0", lambda m: held[int(m[1])], cell)
+
+
+def compact_tables(text: str) -> str:
+    """Every top-level pipe table as ``<table compact>``: rich Markdown has no syntax for the smaller cell
+    indents, and at full size a four-column table runs off a phone's screen."""
+    code = rich_code_regions(text, html=False)
+
+    def convert(match: re.Match[str]) -> str:
+        lines = match.group(0).split("\n")
+        if not _TOP_LEVEL_ROW_RE.match(lines[0]) or any(start <= match.start() < end for start, end in code):
+            return match.group(0)
+        head, marks = _row_cells(lines[0]), _row_cells(lines[1])
+        if len(head) != len(marks):
+            return match.group(0)
+        aligns = ["center" if m.startswith(":") and m.endswith(":") else "right" if m.endswith(":") else "left" for m in marks]
+        rows = [head] + [(_row_cells(line) + [""] * len(head))[:len(head)] for line in lines[2:]]
+        body = "\n".join("<tr>" + "".join(f'<{tag} align="{align}">{_cell_html(cell)}</{tag}>'
+                                         for cell, align in zip(row, aligns)) + "</tr>"
+                         for tag, row in zip(["th"] + ["td"] * len(rows), rows))
+        return f"\n<table compact>\n{body}\n</table>\n"
+    return _RICH_PROTECTED_REGION_RE.sub(convert, text)

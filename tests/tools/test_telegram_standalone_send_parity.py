@@ -358,3 +358,34 @@ def test_an_unhashable_callable_sender_still_delivers(standalone, monkeypatch) -
     monkeypatch.setattr(platform_registry.get("telegram"), "standalone_sender_fn", sender)
     assert standalone.run("daily brief", notify=True) == {"success": True, "message_id": "obj"}
     assert sender.calls == [("daily brief", True)]
+
+
+def test_rich_headings_opt_in_sends_a_heading_through_send_rich_message(standalone) -> None:
+    recipe = "### Pad kra pao\n\nFeeds 4.\n\n- **1 lb** ground beef"
+    standalone.run(recipe, extra={"rich_messages": True, "rich_headings": True})
+    method, payload = standalone.bot.do_api_request.await_args.args[0], standalone.bot.do_api_request.await_args.kwargs["api_kwargs"]
+    assert (method, payload["rich_message"]["markdown"].splitlines()[0]) == ("sendRichMessage", "### Pad kra pao")
+    standalone.bot.do_api_request.reset_mock()
+
+    for text, extra in ((recipe, {"rich_messages": True}),                                    # not opted in
+                        (recipe, {"rich_headings": True}),                                    # rich is off
+                        ("**Done:** issue #12, a #tag", {"rich_messages": True, "rich_headings": True}),
+                        ("Run:\n```sh\n# a comment\nls\n```", {"rich_messages": True, "rich_headings": True})):
+        standalone.run(text, extra=extra)
+        standalone.bot.do_api_request.assert_not_awaited()
+
+
+def test_rich_compact_tables_opt_in_draws_pipe_tables_compact(standalone) -> None:
+    text = ("Pick:\n\n| Machine | Price |\n|:--|--:|\n| **Bambino** with [ESP](https://a.co/x_y_z) | $650 |\n"
+            "| `a\\|b` <br>x < y & *z* | \\*5 |\n| short |\n\n```\n| a | b |\n|---|---|\n```\n\n> | q | r |\n> |---|---|\n\nEnd $5")
+    standalone.run(text, extra={"rich_messages": True, "rich_compact_tables": True})
+    sent = standalone.bot.do_api_request.await_args.kwargs["api_kwargs"]["rich_message"]["markdown"]
+    assert sent.count("<table compact>") == 1
+    assert ('\n<table compact>\n<tr><th align="left">Machine</th><th align="right">Price</th></tr>\n'
+            '<tr><td align="left"><b>Bambino</b> with <a href="https://a.co/x_y_z">ESP</a></td><td align="right">$650</td></tr>\n'
+            '<tr><td align="left"><code>a|b</code> <br>x &lt; y &amp; <i>z</i></td><td align="right">*5</td></tr>\n'
+            '<tr><td align="left">short</td><td align="right"></td></tr>\n</table>\n') in sent
+    assert "```\n| a | b |\n|---|---|\n```" in sent and "> | q | r |" in sent and sent.startswith("Pick:")
+
+    standalone.run(text, extra={"rich_messages": True})  # the default: Telegram's own table
+    assert "<table" not in standalone.bot.do_api_request.await_args.kwargs["api_kwargs"]["rich_message"]["markdown"]
